@@ -17,10 +17,8 @@ jobs:
         include:
           - platform: windows-latest
             args: ""
-          - platform: macos-latest
-            args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
+          - platform: macos-15-intel
+            args: "--target universal-apple-darwin"
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -36,7 +34,7 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ startsWith(matrix.platform, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -56,8 +54,8 @@ jobs:
           releaseBody: |
             ## DeskBox ${{ github.ref_name }}
 
-            - **Windows**: Download the `.msi` or `.exe` (NSIS) installer below.
-            - **macOS (Apple Silicon / Intel)**: Download the corresponding `aarch64` or `x64` `.dmg` below.
+            - **Windows**: Download the `.exe` (NSIS, recommended) or `.msi` installer below.
+            - **macOS (Apple Silicon & Intel Universal)**: Download the `universal.dmg` installer below.
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
