@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capability for desktop overlay and main settings windows",
+  "windows": ["main", "settings"],
+  "permissions": [
+    "core:default",
+    "dialog:default"
+  ]
+}

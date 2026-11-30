@@ -1,0 +1,381 @@
+use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HitRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Default)]
+pub struct HitTestState {
+    pub rects: Arc<Mutex<Vec<HitRect>>>,
+    pub modal_open: Arc<Mutex<bool>>,
+    pub click_through_enabled: Arc<Mutex<bool>>,
+    pub always_on_bottom: Arc<Mutex<bool>>,
+}
+
+static DOUBLE_CLICK_HIDE_ENABLED: AtomicBool = AtomicBool::new(true);
+static HOOK_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+static LAST_DESKTOP_CLICK: OnceLock<Mutex<Option<(Instant, i32, i32)>>> = OnceLock::new();
+
+pub fn set_double_click_hide_enabled(enabled: bool) {
+    DOUBLE_CLICK_HIDE_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+mod win32_impl {
+    use super::*;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetWindowLongPtrW, IsIconic,
+        IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn setup_desktop_overlay(window: &WebviewWindow, always_on_bottom: bool) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_TOOLWINDOW.0 as isize));
+
+            let mut work_area = RECT::default();
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work_area as *mut _ as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+
+            let width = (work_area.right - work_area.left).max(800);
+            let height = (work_area.bottom - work_area.top).max(600);
+            let z_order = if always_on_bottom { HWND_BOTTOM } else { HWND_TOP };
+
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                z_order,
+                work_area.left,
+                work_area.top,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    pub fn set_window_bottom(window: &WebviewWindow, bottom: bool) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+        let z = if bottom { HWND_BOTTOM } else { HWND_TOP };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                z,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    pub fn ensure_overlay_visible(window: &WebviewWindow, always_on_bottom: bool) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                setup_desktop_overlay(window, always_on_bottom);
+            }
+        }
+    }
+
+    unsafe extern "system" fn enum_windows_find_defview(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let shell_view_name = to_wide("SHELLDLL_DefView");
+        if let Ok(def_view) = FindWindowExW(
+            hwnd,
+            HWND::default(),
+            PCWSTR(shell_view_name.as_ptr()),
+            PCWSTR::null(),
+        ) {
+            if !def_view.0.is_null() {
+                let list_view_name = to_wide("SysListView32");
+                if let Ok(list_view) = FindWindowExW(
+                    def_view,
+                    HWND::default(),
+                    PCWSTR(list_view_name.as_ptr()),
+                    PCWSTR::null(),
+                ) {
+                    if !list_view.0.is_null() {
+                        let target_ptr = lparam.0 as *mut HWND;
+                        *target_ptr = list_view;
+                        return BOOL(0);
+                    }
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    pub fn set_native_desktop_icons_visible(visible: bool) -> Result<(), String> {
+        unsafe {
+            let progman_name = to_wide("Progman");
+            let progman =
+                FindWindowW(PCWSTR(progman_name.as_ptr()), PCWSTR::null()).unwrap_or_default();
+
+            let mut list_view = HWND::default();
+            if !progman.0.is_null() {
+                let shell_view_name = to_wide("SHELLDLL_DefView");
+                if let Ok(def_view) = FindWindowExW(
+                    progman,
+                    HWND::default(),
+                    PCWSTR(shell_view_name.as_ptr()),
+                    PCWSTR::null(),
+                ) {
+                    if !def_view.0.is_null() {
+                        let list_view_name = to_wide("SysListView32");
+                        list_view = FindWindowExW(
+                            def_view,
+                            HWND::default(),
+                            PCWSTR(list_view_name.as_ptr()),
+                            PCWSTR::null(),
+                        )
+                        .unwrap_or_default();
+                    }
+                }
+            }
+
+            if list_view.0.is_null() {
+                let _ = EnumWindows(
+                    Some(enum_windows_find_defview),
+                    LPARAM(&mut list_view as *mut HWND as isize),
+                );
+            }
+
+            if list_view.0.is_null() {
+                return Err("未找到桌面图标列表控件 (SysListView32)".to_string());
+            }
+
+            let cmd = if visible { SW_SHOW } else { SW_HIDE };
+            let _ = ShowWindow(list_view, cmd);
+            Ok(())
+        }
+    }
+
+    pub fn get_cursor_pos_logical(window: &WebviewWindow) -> Option<(f64, f64)> {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                let scale = window.scale_factor().unwrap_or(1.0);
+                let pos = window.outer_position().unwrap_or_default();
+                let lx = (pt.x - pos.x) as f64 / scale;
+                let ly = (pt.y - pos.y) as f64 / scale;
+                return Some((lx, ly));
+            }
+        }
+        None
+    }
+
+    unsafe extern "system" fn low_level_mouse_proc(
+        code: i32,
+        wparam: windows::Win32::Foundation::WPARAM,
+        lparam: LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CallNextHookEx, GetClassNameW, SendMessageW, WindowFromPoint, MSLLHOOKSTRUCT,
+            WM_LBUTTONUP,
+        };
+        const LVM_GETSELECTEDCOUNT: u32 = 0x1032;
+
+        if code >= 0
+            && wparam.0 as u32 == WM_LBUTTONUP
+            && DOUBLE_CLICK_HIDE_ENABLED.load(Ordering::Relaxed)
+        {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let pt = info.pt;
+            let hwnd_under = WindowFromPoint(pt);
+            if !hwnd_under.0.is_null() {
+                let mut cls_buf = [0u16; 64];
+                let len = GetClassNameW(hwnd_under, &mut cls_buf) as usize;
+                let cls_name = String::from_utf16_lossy(&cls_buf[..len]);
+
+                let is_blank_desktop = if cls_name == "SysListView32" {
+                    // Only treat as blank desktop click when no native icon is selected
+                    SendMessageW(
+                        hwnd_under,
+                        LVM_GETSELECTEDCOUNT,
+                        windows::Win32::Foundation::WPARAM(0),
+                        LPARAM(0),
+                    )
+                    .0 == 0
+                } else {
+                    cls_name == "SHELLDLL_DefView"
+                        || cls_name == "WorkerW"
+                        || cls_name == "Progman"
+                };
+
+                if is_blank_desktop {
+                    let lock = LAST_DESKTOP_CLICK.get_or_init(|| Mutex::new(None));
+                    if let Ok(mut guard) = lock.lock() {
+                        let now = Instant::now();
+                        if let Some((prev_time, px, py)) = *guard {
+                            if now.duration_since(prev_time) <= Duration::from_millis(450)
+                                && (pt.x - px).abs() <= 8
+                                && (pt.y - py).abs() <= 8
+                            {
+                                *guard = None;
+                                if let Some(app) = HOOK_APP_HANDLE.get() {
+                                    let _ = app.emit("double-click-desktop-toggle", ());
+                                }
+                            } else {
+                                *guard = Some((now, pt.x, pt.y));
+                            }
+                        } else {
+                            *guard = Some((now, pt.x, pt.y));
+                        }
+                    }
+                }
+            }
+        }
+
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+
+    pub fn start_desktop_double_click_hook(app: AppHandle) {
+        let _ = HOOK_APP_HANDLE.set(app);
+        std::thread::spawn(move || {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, MSG,
+                WH_MOUSE_LL,
+            };
+            unsafe {
+                let Ok(_hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0)
+                else {
+                    return;
+                };
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+    }
+}
+
+pub fn init_desktop_layer(
+    app: &AppHandle,
+    state: &HitTestState,
+    always_on_bottom: bool,
+    double_click_hide: bool,
+) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+
+    *state.always_on_bottom.lock().unwrap_or_else(|e| e.into_inner()) = always_on_bottom;
+    set_double_click_hide_enabled(double_click_hide);
+
+    #[cfg(windows)]
+    {
+        win32_impl::setup_desktop_overlay(&window, always_on_bottom);
+        win32_impl::start_desktop_double_click_hook(app.clone());
+    }
+
+    let rects = Arc::clone(&state.rects);
+    let modal_open = Arc::clone(&state.modal_open);
+    let enabled = Arc::clone(&state.click_through_enabled);
+    let bottom_flag = Arc::clone(&state.always_on_bottom);
+
+    std::thread::spawn(move || {
+        let mut last_ignored: Option<bool> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(35));
+
+            let is_bottom = *bottom_flag.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(windows)]
+            win32_impl::ensure_overlay_visible(&window, is_bottom);
+
+            let is_enabled = *enabled.lock().unwrap_or_else(|e| e.into_inner());
+            if !is_enabled {
+                if last_ignored != Some(false) {
+                    let _ = window.set_ignore_cursor_events(false);
+                    last_ignored = Some(false);
+                }
+                continue;
+            }
+
+            let is_modal = *modal_open.lock().unwrap_or_else(|e| e.into_inner());
+            if is_modal {
+                if last_ignored != Some(false) {
+                    let _ = window.set_ignore_cursor_events(false);
+                    last_ignored = Some(false);
+                }
+                continue;
+            }
+
+            #[cfg(windows)]
+            if let Some((cx, cy)) = win32_impl::get_cursor_pos_logical(&window) {
+                let guard = rects.lock().unwrap_or_else(|e| e.into_inner());
+                let inside = guard.iter().any(|r| {
+                    cx >= r.x && cx <= r.x + r.width && cy >= r.y && cy <= r.y + r.height
+                });
+                let should_ignore = !inside;
+                if last_ignored != Some(should_ignore) {
+                    let _ = window.set_ignore_cursor_events(should_ignore);
+                    last_ignored = Some(should_ignore);
+                }
+            }
+        }
+    });
+}
+
+pub fn set_native_icons_visible(visible: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32_impl::set_native_desktop_icons_visible(visible)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = visible;
+        Ok(())
+    }
+}
+
+pub fn set_overlay_always_on_bottom(app: &AppHandle, state: &HitTestState, bottom: bool) {
+    *state.always_on_bottom.lock().unwrap_or_else(|e| e.into_inner()) = bottom;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_always_on_bottom(bottom);
+        #[cfg(windows)]
+        win32_impl::set_window_bottom(&window, bottom);
+    }
+}
+
+pub fn restore_overlay(app: &AppHandle, bottom: bool) {
+    if let Some(window) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        win32_impl::setup_desktop_overlay(&window, bottom);
+        let _ = window.show();
+    }
+}

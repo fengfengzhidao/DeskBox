@@ -1,0 +1,118 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use tauri::{AppHandle, Manager};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FenceTab {
+    pub id: String,
+    pub title: String,
+    pub mapped_path: Option<String>,
+    pub item_paths: Vec<String>,
+}
+
+fn default_view_mode() -> String {
+    "grid".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Fence {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub collapsed: bool,
+    pub color: String,
+    pub tabs: Vec<FenceTab>,
+    pub active_tab_id: String,
+    #[serde(default = "default_view_mode")]
+    pub view_mode: String,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrganizeRule {
+    pub id: String,
+    pub name: String,
+    pub target_tab_id: String,
+    /// "ext" | "keyword" | "is_dir" | "is_shortcut"
+    pub match_type: String,
+    pub pattern: String,
+    pub enabled: bool,
+}
+
+fn default_opacity() -> f64 {
+    0.72
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub schema_version: u32,
+    pub fences: Vec<Fence>,
+    pub rules: Vec<OrganizeRule>,
+    pub auto_organize: bool,
+    pub fences_hidden: bool,
+    pub hide_native_icons: bool,
+    pub always_on_bottom: bool,
+    #[serde(default = "default_opacity")]
+    pub fence_opacity: f64,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub show_shortcut_arrow: bool,
+    #[serde(default = "default_true")]
+    pub double_click_hide_desktop: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            fences: vec![],
+            rules: vec![],
+            auto_organize: true,
+            fences_hidden: false,
+            hide_native_icons: false,
+            always_on_bottom: true,
+            fence_opacity: default_opacity(),
+            auto_start: false,
+            show_shortcut_arrow: true,
+            double_click_hide_desktop: true,
+        }
+    }
+}
+
+fn config_path(app: &AppHandle) -> PathBuf {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let _ = fs::create_dir_all(&dir);
+    dir.join("fences_config.json")
+}
+
+pub fn load_config(app: &AppHandle) -> AppConfig {
+    let path = config_path(app);
+    if let Ok(content) = fs::read_to_string(&path) {
+        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&content) {
+            if cfg.schema_version == 2 {
+                return cfg;
+            }
+        }
+    }
+    let default_cfg = AppConfig::default();
+    let _ = save_config(app, &default_cfg);
+    default_cfg
+}
+
+pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
+    let path = config_path(app);
+    let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}

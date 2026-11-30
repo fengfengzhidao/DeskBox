@@ -1,0 +1,910 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import {
+  ExternalLink,
+  File as FileIcon,
+  Folder as FolderIcon,
+  FolderOpen,
+  LogOut,
+  Plus,
+  Settings,
+  Trash2,
+} from "lucide-react";
+import { FenceCard } from "./components/FenceCard";
+import { AppConfig, DesktopItem, Fence, FenceTab, HitRect } from "./types";
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  item: DesktopItem;
+  fenceId: string;
+  tab: FenceTab;
+}
+
+interface FenceMenuState {
+  x: number;
+  y: number;
+  fenceId: string;
+}
+
+interface PointerDragState {
+  item: DesktopItem;
+  sourceFenceId: string;
+  sourceTabId: string;
+  x: number;
+  y: number;
+  hoverItemPath: string | null;
+  hoverTabId: string | null;
+  hoverFenceId: string | null;
+  isOutsideAllFences: boolean;
+}
+
+export const App: React.FC = () => {
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [desktopItems, setDesktopItems] = useState<DesktopItem[]>([]);
+  const [extraItems, setExtraItems] = useState<Record<string, DesktopItem>>({});
+  const [mappedItems, setMappedItems] = useState<Record<string, DesktopItem[]>>(
+    {}
+  );
+  const [externalHoverFenceId, setExternalHoverFenceId] = useState<string | null>(
+    null
+  );
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [fenceMenu, setFenceMenu] = useState<FenceMenuState | null>(null);
+  const [pointerDrag, setPointerDrag] = useState<PointerDragState | null>(null);
+
+  const configRef = useRef<AppConfig | null>(null);
+  configRef.current = config;
+
+  // Keep track of paths explicitly restored to Desktop so auto-organize won't immediately pull them back
+  const restoredIgnoreSet = useRef<Set<string>>(new Set());
+  // Prevent fs-watcher refresh from racing with an active drop/stash operation
+  const isDroppingRef = useRef<boolean>(false);
+
+  const persistConfig = useCallback((next: AppConfig) => {
+    setConfig(next);
+    configRef.current = next;
+    invoke("save_app_config", { config: next }).catch(console.error);
+  }, []);
+
+  const hydrateExternalItems = useCallback(
+    async (cfg: AppConfig, currentDesktopItems: DesktopItem[]) => {
+      const desktopPathSet = new Set(
+        currentDesktopItems.map((i) => i.path.toLowerCase())
+      );
+      const missingPaths: string[] = [];
+      for (const f of cfg.fences) {
+        for (const t of f.tabs) {
+          if (t.mapped_path) continue;
+          for (const p of t.item_paths) {
+            if (!desktopPathSet.has(p.toLowerCase())) {
+              missingPaths.push(p);
+            }
+          }
+        }
+      }
+      if (missingPaths.length === 0) return;
+
+      try {
+        const loaded = await invoke<DesktopItem[]>("get_items_by_paths", {
+          paths: Array.from(new Set(missingPaths)),
+        });
+        setExtraItems((prev) => {
+          const next = { ...prev };
+          for (const item of loaded) {
+            next[item.path] = item;
+          }
+          return next;
+        });
+      } catch (err) {
+        console.error("Failed to load external items:", err);
+      }
+    },
+    []
+  );
+
+  const refreshAllFiles = useCallback(
+    async (currentConfig: AppConfig) => {
+      try {
+        const items = await invoke<DesktopItem[]>("get_desktop_items");
+        setDesktopItems(items);
+        await hydrateExternalItems(currentConfig, items);
+
+        const mappedEntries: Record<string, DesktopItem[]> = {};
+        for (const fence of currentConfig.fences) {
+          for (const tab of fence.tabs) {
+            if (tab.mapped_path) {
+              const folderItems = await invoke<DesktopItem[]>(
+                "get_mapped_folder_items",
+                { folderPath: tab.mapped_path }
+              );
+              mappedEntries[tab.id] = folderItems;
+            }
+          }
+        }
+        setMappedItems(mappedEntries);
+      } catch (err) {
+        console.error("Failed to refresh desktop items:", err);
+      }
+    },
+    [hydrateExternalItems]
+  );
+
+  // Initial load
+  useEffect(() => {
+    invoke<AppConfig>("load_app_config").then((cfg) => {
+      setConfig(cfg);
+      configRef.current = cfg;
+      refreshAllFiles(cfg);
+    });
+  }, [refreshAllFiles]);
+
+  // Close context menus on global click / escape & keep mouse events active while dragging or menu open
+  useEffect(() => {
+    invoke("set_modal_open", {
+      open: Boolean(contextMenu || fenceMenu || pointerDrag),
+    }).catch(console.error);
+    if (!contextMenu && !fenceMenu) return;
+
+    const close = () => {
+      setContextMenu(null);
+      setFenceMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [contextMenu, fenceMenu, pointerDrag]);
+
+  // Listen to native OS file drag-and-drop onto desktop fences
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+
+    const findFenceAtPoint = (physX: number, physY: number): Fence | null => {
+      const cfg = configRef.current;
+      if (!cfg || cfg.fences_hidden) return null;
+      const dpr = window.devicePixelRatio || 1;
+      const lx = physX / dpr;
+      const ly = physY / dpr;
+      for (let i = cfg.fences.length - 1; i >= 0; i--) {
+        const f = cfg.fences[i];
+        const w = f.width;
+        const h = f.collapsed ? 40 : f.height;
+        if (lx >= f.x && lx <= f.x + w && ly >= f.y && ly <= f.y + h) {
+          return f;
+        }
+      }
+      return null;
+    };
+
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (cancelled) return;
+        const payload = event.payload;
+        if (payload.type === "over" || payload.type === "enter") {
+          const target = findFenceAtPoint(payload.position.x, payload.position.y);
+          setExternalHoverFenceId(target ? target.id : null);
+        } else if (payload.type === "leave") {
+          setExternalHoverFenceId(null);
+        } else if (payload.type === "drop") {
+          setExternalHoverFenceId(null);
+          if (isDroppingRef.current) return;
+
+          const target = findFenceAtPoint(payload.position.x, payload.position.y);
+          const cfg = configRef.current;
+          if (!target || !cfg || payload.paths.length === 0) return;
+
+          const activeTab =
+            target.tabs.find((t) => t.id === target.active_tab_id) ??
+            target.tabs[0];
+          if (!activeTab || activeTab.mapped_path) return;
+
+          isDroppingRef.current = true;
+          try {
+            // Deduplicate incoming paths case-insensitively
+            const uniqueRawPaths: string[] = [];
+            const seenRaw = new Set<string>();
+            for (const p of payload.paths) {
+              const key = p.toLowerCase();
+              if (!seenRaw.has(key)) {
+                seenRaw.add(key);
+                uniqueRawPaths.push(p);
+              }
+            }
+
+            // Stash user Desktop files into vault in parallel; skip any path that fails (e.g. already moved)
+            const stashResults = await Promise.all(
+              uniqueRawPaths.map(async (rawPath) => {
+                restoredIgnoreSet.current.delete(rawPath.toLowerCase());
+                try {
+                  return await invoke<string>("stash_desktop_file", {
+                    path: rawPath,
+                  });
+                } catch {
+                  return null;
+                }
+              })
+            );
+
+            const stashedPaths = stashResults.filter((p): p is string => Boolean(p));
+            if (stashedPaths.length === 0) return;
+
+            const stashedLower = new Set(stashedPaths.map((p) => p.toLowerCase()));
+
+            // Load icons/metadata for dropped/stashed files immediately
+            try {
+              const loaded = await invoke<DesktopItem[]>("get_items_by_paths", {
+                paths: stashedPaths,
+              });
+              setExtraItems((prev) => {
+                const next = { ...prev };
+                for (const item of loaded) {
+                  next[item.path] = item;
+                }
+                return next;
+              });
+            } catch (err) {
+              console.error("Failed to load dropped items:", err);
+            }
+
+            const latestCfg = configRef.current ?? cfg;
+            const nextFences = latestCfg.fences.map((f) => ({
+              ...f,
+              tabs: f.tabs.map((t) => {
+                if (t.mapped_path) return t;
+                const filtered = t.item_paths.filter(
+                  (p) => !stashedLower.has(p.toLowerCase()) && !seenRaw.has(p.toLowerCase())
+                );
+                if (f.id === target.id && t.id === activeTab.id) {
+                  return {
+                    ...t,
+                    item_paths: [...filtered, ...stashedPaths],
+                  };
+                }
+                return { ...t, item_paths: filtered };
+              }),
+            }));
+
+            persistConfig({ ...latestCfg, fences: nextFences });
+          } finally {
+            setTimeout(() => {
+              isDroppingRef.current = false;
+            }, 600);
+          }
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [persistConfig]);
+
+  // Listen to config updates from Settings window, FS changes, and double-click desktop toggle
+  useEffect(() => {
+    const unlistenCfg = listen<AppConfig>("config-updated", (event) => {
+      const prevArrow = configRef.current?.show_shortcut_arrow ?? true;
+      const nextCfg = event.payload;
+      const nextArrow = nextCfg.show_shortcut_arrow ?? true;
+      setConfig(nextCfg);
+      configRef.current = nextCfg;
+
+      if (prevArrow !== nextArrow) {
+        refreshAllFiles(nextCfg);
+        return;
+      }
+
+      (async () => {
+        const mappedEntries: Record<string, DesktopItem[]> = {};
+        for (const fence of nextCfg.fences) {
+          for (const tab of fence.tabs) {
+            if (tab.mapped_path) {
+              try {
+                mappedEntries[tab.id] = await invoke<DesktopItem[]>(
+                  "get_mapped_folder_items",
+                  { folderPath: tab.mapped_path }
+                );
+              } catch {
+                mappedEntries[tab.id] = [];
+              }
+            }
+          }
+        }
+        setMappedItems(mappedEntries);
+      })();
+    });
+
+    const unlistenFs = listen("desktop-fs-changed", () => {
+      if (configRef.current && !isDroppingRef.current) {
+        refreshAllFiles(configRef.current);
+      }
+    });
+
+    const unlistenDblClick = listen("double-click-desktop-toggle", () => {
+      const latest = configRef.current;
+      if (!latest || !(latest.double_click_hide_desktop ?? true)) return;
+      const nextHidden = !latest.fences_hidden;
+      invoke("toggle_native_icons", { visible: !nextHidden }).catch(console.error);
+      persistConfig({
+        ...latest,
+        fences_hidden: nextHidden,
+        hide_native_icons: nextHidden,
+      });
+    });
+
+    return () => {
+      unlistenCfg.then((u) => u());
+      unlistenFs.then((u) => u());
+      unlistenDblClick.then((u) => u());
+    };
+  }, [persistConfig, refreshAllFiles]);
+
+  // Sync clickable hit-test regions to Rust
+  useEffect(() => {
+    if (!config) return;
+    const rects: HitRect[] = [];
+
+    if (!config.fences_hidden) {
+      for (const f of config.fences) {
+        rects.push({
+          x: f.x,
+          y: f.y,
+          width: f.width,
+          height: f.collapsed ? 40 : f.height,
+        });
+      }
+    }
+
+    invoke("update_hit_rects", { rects }).catch(console.error);
+  }, [config]);
+
+  const itemMap = useMemo(() => {
+    const map = new Map<string, DesktopItem>();
+    for (const item of desktopItems) {
+      map.set(item.path, item);
+    }
+    for (const [p, item] of Object.entries(extraItems)) {
+      if (!map.has(p)) {
+        map.set(p, item);
+      }
+    }
+    return map;
+  }, [desktopItems, extraItems]);
+
+  if (!config) return null;
+
+  const handleUpdateFence = (updated: Fence) => {
+    persistConfig({
+      ...config,
+      fences: config.fences.map((f) => (f.id === updated.id ? updated : f)),
+    });
+  };
+
+  const handleDropItem = (
+    itemPath: string,
+    targetFenceId: string,
+    targetTabId: string
+  ) => {
+    const nextFences = config.fences.map((f) => ({
+      ...f,
+      tabs: f.tabs.map((t) => {
+        if (t.mapped_path) return t;
+        const filtered = t.item_paths.filter((p) => p !== itemPath);
+        if (f.id === targetFenceId && t.id === targetTabId) {
+          return { ...t, item_paths: [...filtered, itemPath] };
+        }
+        return { ...t, item_paths: filtered };
+      }),
+    }));
+    persistConfig({ ...config, fences: nextFences });
+  };
+
+  const handleReorderItem = (
+    sourcePath: string,
+    targetPath: string,
+    targetFenceId: string,
+    targetTabId: string
+  ) => {
+    const nextFences = config.fences.map((f) => ({
+      ...f,
+      tabs: f.tabs.map((t) => {
+        if (t.mapped_path) return t;
+        const withoutSource = t.item_paths.filter((p) => p !== sourcePath);
+        if (f.id === targetFenceId && t.id === targetTabId) {
+          const targetIdx = withoutSource.indexOf(targetPath);
+          if (targetIdx >= 0) {
+            withoutSource.splice(targetIdx, 0, sourcePath);
+          } else {
+            withoutSource.push(sourcePath);
+          }
+        }
+        return { ...t, item_paths: withoutSource };
+      }),
+    }));
+    persistConfig({ ...config, fences: nextFences });
+  };
+
+  const handleStartPointerDrag = (
+    e: React.MouseEvent,
+    item: DesktopItem,
+    sourceFenceId: string,
+    sourceTabId: string
+  ) => {
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+
+    const inspectPoint = (cx: number, cy: number) => {
+      const els = document.elementsFromPoint(cx, cy);
+      let hoverItemPath: string | null = null;
+      let hoverItemFenceId: string | null = null;
+      let hoverItemTabId: string | null = null;
+      let hoverTabId: string | null = null;
+      let hoverTabFenceId: string | null = null;
+      let hoverFenceId: string | null = null;
+      let hoverFenceActiveTabId: string | null = null;
+
+      for (const el of els) {
+        if (!(el instanceof HTMLElement)) continue;
+        if (!hoverItemPath && el.dataset.itemPath) {
+          hoverItemPath = el.dataset.itemPath;
+          hoverItemFenceId = el.dataset.itemFenceId ?? null;
+          hoverItemTabId = el.dataset.itemTabId ?? null;
+        }
+        if (!hoverTabId && el.dataset.dropTabId) {
+          hoverTabId = el.dataset.dropTabId;
+          hoverTabFenceId = el.dataset.dropFenceId ?? null;
+        }
+        if (!hoverFenceId && el.dataset.dropFenceId && el.dataset.dropActiveTabId) {
+          hoverFenceId = el.dataset.dropFenceId;
+          hoverFenceActiveTabId = el.dataset.dropActiveTabId;
+        }
+      }
+      return {
+        hoverItemPath,
+        hoverItemFenceId,
+        hoverItemTabId,
+        hoverTabId,
+        hoverTabFenceId,
+        hoverFenceId,
+        hoverFenceActiveTabId,
+      };
+    };
+
+    const isPointInsideAnyFence = (cx: number, cy: number): boolean => {
+      const cfg = configRef.current;
+      if (!cfg) return false;
+      return cfg.fences.some((f) => {
+        const w = f.width;
+        const h = f.collapsed ? 40 : f.height;
+        return cx >= f.x && cx <= f.x + w && cy >= f.y && cy <= f.y + h;
+      });
+    };
+
+    const onMouseMove = (ev: MouseEvent) => {
+      if (!started) {
+        const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
+        if (dist < 6) return;
+        started = true;
+      }
+      const hit = inspectPoint(ev.clientX, ev.clientY);
+      const outside = !isPointInsideAnyFence(ev.clientX, ev.clientY);
+      setPointerDrag({
+        item,
+        sourceFenceId,
+        sourceTabId,
+        x: ev.clientX,
+        y: ev.clientY,
+        hoverItemPath: hit.hoverItemPath,
+        hoverTabId: hit.hoverTabId,
+        hoverFenceId: hit.hoverItemPath || hit.hoverTabId ? null : hit.hoverFenceId,
+        isOutsideAllFences: outside,
+      });
+    };
+
+    const onMouseUp = (ev: MouseEvent) => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+
+      if (!started) return;
+      const hit = inspectPoint(ev.clientX, ev.clientY);
+      const outside = !isPointInsideAnyFence(ev.clientX, ev.clientY);
+      setPointerDrag(null);
+
+      if (
+        hit.hoverItemPath &&
+        hit.hoverItemPath !== item.path &&
+        hit.hoverItemFenceId &&
+        hit.hoverItemTabId
+      ) {
+        handleReorderItem(
+          item.path,
+          hit.hoverItemPath,
+          hit.hoverItemFenceId,
+          hit.hoverItemTabId
+        );
+      } else if (hit.hoverTabId && hit.hoverTabFenceId) {
+        handleDropItem(item.path, hit.hoverTabFenceId, hit.hoverTabId);
+      } else if (hit.hoverFenceId && hit.hoverFenceActiveTabId) {
+        handleDropItem(item.path, hit.hoverFenceId, hit.hoverFenceActiveTabId);
+      } else if (outside) {
+        // Dragged out of all fences onto blank Desktop -> restore right at the drop cursor position!
+        handleMoveOutToDesktop(item, sourceFenceId, sourceTabId, true);
+      }
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
+
+  const handleCreateFenceFromOverlay = () => {
+    setFenceMenu(null);
+    const latestCfg = configRef.current ?? config;
+    const idx = latestCfg.fences.length + 1;
+    const tabId = `tab-${Date.now()}`;
+    const width = 340;
+    const screenW = window.innerWidth || window.screen.availWidth || 1920;
+    const x = Math.max(16, screenW - width - 16 - ((idx - 1) % 3) * 24);
+    const y = 16 + ((idx - 1) % 4) * 32;
+
+    const newFence: Fence = {
+      id: `fence-${Date.now()}`,
+      x,
+      y,
+      width,
+      height: 280,
+      collapsed: false,
+      color: "rgba(10, 14, 22, 0.72)",
+      tabs: [
+        {
+          id: tabId,
+          title: `分区 ${idx}`,
+          mapped_path: null,
+          item_paths: [],
+        },
+      ],
+      active_tab_id: tabId,
+      view_mode: "grid",
+      locked: false,
+    };
+    persistConfig({ ...latestCfg, fences: [...latestCfg.fences, newFence] });
+  };
+
+  const handleDissolveFence = async (fenceId: string) => {
+    setFenceMenu(null);
+    const latestCfg = configRef.current ?? config;
+    const target = latestCfg.fences.find((f) => f.id === fenceId);
+    if (target) {
+      isDroppingRef.current = true;
+      const paths = target.tabs
+        .filter((t) => !t.mapped_path)
+        .flatMap((t) => t.item_paths);
+      for (const p of paths) {
+        try {
+          const restored = await invoke<string>("restore_to_desktop", { path: p });
+          restoredIgnoreSet.current.add(restored.toLowerCase());
+          restoredIgnoreSet.current.add(p.toLowerCase());
+        } catch {
+          // ignore non-vault paths
+        }
+      }
+      setTimeout(() => {
+        isDroppingRef.current = false;
+      }, 600);
+    }
+    persistConfig({
+      ...latestCfg,
+      fences: latestCfg.fences.filter((f) => f.id !== fenceId),
+    });
+  };
+
+  const handleNativeItemContextMenu = async (
+    item: DesktopItem,
+    fenceId: string,
+    tab: FenceTab
+  ) => {
+    setFenceMenu(null);
+    setContextMenu(null);
+    try {
+      const action = await invoke<string>("show_native_context_menu", {
+        path: item.path,
+        allowEject: !tab.mapped_path,
+      });
+
+      if (action === "ejected") {
+        await handleMoveOutToDesktop(item, fenceId, tab.id);
+      } else if (action === "invoked") {
+        // After invoking a native shell command (e.g. Delete or Cut), check if the file was removed
+        setTimeout(async () => {
+          const stillExists = await invoke<boolean>("path_exists", {
+            path: item.path,
+          }).catch(() => true);
+
+          if (!stillExists) {
+            if (tab.mapped_path) {
+              if (configRef.current) refreshAllFiles(configRef.current);
+            } else {
+              const latestCfg = configRef.current;
+              if (!latestCfg) return;
+              const nextFences = latestCfg.fences.map((f) =>
+                f.id !== fenceId
+                  ? f
+                  : {
+                      ...f,
+                      tabs: f.tabs.map((t) =>
+                        t.id !== tab.id
+                          ? t
+                          : {
+                              ...t,
+                              item_paths: t.item_paths.filter(
+                                (p) => p !== item.path
+                              ),
+                            }
+                      ),
+                    }
+              );
+              persistConfig({ ...latestCfg, fences: nextFences });
+            }
+          } else if (tab.mapped_path && configRef.current) {
+            refreshAllFiles(configRef.current);
+          }
+        }, 450);
+      }
+    } catch (err) {
+      console.error("Native context menu failed:", err);
+    }
+  };
+
+  const handleOpenItem = (path: string) => {
+    invoke("open_item", { path }).catch(console.error);
+  };
+
+  const handleMoveOutToDesktop = async (
+    item: DesktopItem,
+    fenceId: string,
+    tabId: string,
+    atCursor = false
+  ) => {
+    setContextMenu(null);
+    isDroppingRef.current = true;
+    try {
+      const restoredPath = await invoke<string>("restore_to_desktop", {
+        path: item.path,
+        atCursor,
+      });
+      restoredIgnoreSet.current.add(restoredPath.toLowerCase());
+      restoredIgnoreSet.current.add(item.path.toLowerCase());
+    } catch (err) {
+      console.error("Failed to restore item to desktop:", err);
+    }
+
+    const latestCfg = configRef.current ?? config;
+    const nextFences = latestCfg.fences.map((f) =>
+      f.id !== fenceId
+        ? f
+        : {
+            ...f,
+            tabs: f.tabs.map((t) =>
+              t.id !== tabId
+                ? t
+                : {
+                    ...t,
+                    item_paths: t.item_paths.filter((p) => p !== item.path),
+                  }
+            ),
+          }
+    );
+    persistConfig({ ...latestCfg, fences: nextFences });
+    setTimeout(() => {
+      isDroppingRef.current = false;
+    }, 600);
+  };
+
+  const handleDeleteItem = async (
+    item: DesktopItem,
+    fenceId: string,
+    tab: FenceTab
+  ) => {
+    setContextMenu(null);
+    try {
+      await invoke("delete_file_to_recycle_bin", { path: item.path });
+    } catch (err) {
+      console.error("Failed to delete item:", err);
+      return;
+    }
+
+    if (tab.mapped_path) {
+      refreshAllFiles(config);
+    } else {
+      const nextFences = config.fences.map((f) =>
+        f.id !== fenceId
+          ? f
+          : {
+              ...f,
+              tabs: f.tabs.map((t) =>
+                t.id !== tab.id
+                  ? t
+                  : {
+                      ...t,
+                      item_paths: t.item_paths.filter((p) => p !== item.path),
+                    }
+              ),
+            }
+      );
+      persistConfig({ ...config, fences: nextFences });
+    }
+  };
+
+  return (
+    <div
+      className="desktop-canvas"
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {!config.fences_hidden &&
+        config.fences.map((fence) => {
+          const itemsByTab: Record<string, DesktopItem[]> = {};
+          for (const tab of fence.tabs) {
+            itemsByTab[tab.id] = tab.mapped_path
+              ? mappedItems[tab.id] ?? []
+              : tab.item_paths
+                  .map((p) => itemMap.get(p))
+                  .filter((x): x is DesktopItem => Boolean(x));
+          }
+
+          return (
+            <FenceCard
+              key={fence.id}
+              fence={fence}
+              otherFences={config.fences.filter((f) => f.id !== fence.id)}
+              opacity={config.fence_opacity ?? 0.72}
+              isExternalDragOver={externalHoverFenceId === fence.id}
+              draggingItemPath={pointerDrag?.item.path ?? null}
+              hoverTargetItemPath={pointerDrag?.hoverItemPath ?? null}
+              hoverTargetTabId={pointerDrag?.hoverTabId ?? null}
+              hoverTargetFenceId={pointerDrag?.hoverFenceId ?? null}
+              itemsByTab={itemsByTab}
+              onUpdate={handleUpdateFence}
+              onOpenItem={handleOpenItem}
+              onStartPointerDrag={handleStartPointerDrag}
+              onContextMenuItem={(_x, _y, item, fenceId, tab) => {
+                handleNativeItemContextMenu(item, fenceId, tab);
+              }}
+              onOpenFenceMenu={(x, y, fenceId) => {
+                setContextMenu(null);
+                setFenceMenu({ x, y, fenceId });
+              }}
+            />
+          );
+        })}
+
+      {fenceMenu && (
+        <div
+          className="item-context-menu"
+          style={{
+            left: Math.max(8, Math.min(fenceMenu.x, window.innerWidth - 196)),
+            top: Math.max(8, Math.min(fenceMenu.y, window.innerHeight - 140)),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button onClick={handleCreateFenceFromOverlay}>
+            <Plus size={13} /> 新建分区
+          </button>
+          <button
+            onClick={() => {
+              setFenceMenu(null);
+              invoke("open_settings_window").catch(console.error);
+            }}
+          >
+            <Settings size={13} /> 设置中心
+          </button>
+          <div className="context-divider" />
+          <button
+            className="danger"
+            onClick={() => handleDissolveFence(fenceMenu.fenceId)}
+          >
+            <Trash2 size={13} /> 解散当前分区
+          </button>
+        </div>
+      )}
+
+      {pointerDrag && (
+        <div
+          className={`drag-ghost ${
+            pointerDrag.isOutsideAllFences ? "drag-ghost-eject" : ""
+          }`}
+          style={{
+            left: pointerDrag.x - 36,
+            top: pointerDrag.y - 30,
+          }}
+        >
+          <div className="item-icon">
+            {pointerDrag.item.icon_base64 ? (
+              <img src={pointerDrag.item.icon_base64} alt="" draggable={false} />
+            ) : pointerDrag.item.is_dir ? (
+              <FolderIcon size={28} color="#fbbf24" />
+            ) : (
+              <FileIcon size={28} color="#94a3b8" />
+            )}
+          </div>
+          <div className="item-name">{pointerDrag.item.name}</div>
+          {pointerDrag.isOutsideAllFences && (
+            <div className="drag-eject-badge">松手移回桌面</div>
+          )}
+        </div>
+      )}
+
+      {contextMenu && (
+        <div
+          className="item-context-menu"
+          style={{
+            left: Math.min(contextMenu.x, window.innerWidth - 200),
+            top: Math.min(contextMenu.y, window.innerHeight - 170),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            onClick={() => {
+              handleOpenItem(contextMenu.item.path);
+              setContextMenu(null);
+            }}
+          >
+            <ExternalLink size={13} /> 打开
+          </button>
+          <button
+            onClick={() => {
+              invoke("reveal_in_explorer", { path: contextMenu.item.path }).catch(
+                console.error
+              );
+              setContextMenu(null);
+            }}
+          >
+            <FolderOpen size={13} /> 在资源管理器中显示
+          </button>
+          {!contextMenu.tab.mapped_path && (
+            <button
+              onClick={() =>
+                handleMoveOutToDesktop(
+                  contextMenu.item,
+                  contextMenu.fenceId,
+                  contextMenu.tab.id
+                )
+              }
+            >
+              <LogOut size={13} /> 移出分区（还原到桌面）
+            </button>
+          )}
+          <div className="context-divider" />
+          <button
+            className="danger"
+            onClick={() =>
+              handleDeleteItem(
+                contextMenu.item,
+                contextMenu.fenceId,
+                contextMenu.tab
+              )
+            }
+          >
+            <Trash2 size={13} /> 删除文件（移入回收站）
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;

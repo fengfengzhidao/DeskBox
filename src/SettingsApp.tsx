@@ -1,0 +1,538 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  AlertTriangle,
+  FolderPlus,
+  LayoutGrid,
+  Plus,
+  Settings,
+  Trash2,
+} from "lucide-react";
+import appIcon from "./assets/app-icon.png";
+import { AppConfig, Fence, FenceTab } from "./types";
+
+type NavKey = "fences" | "settings";
+
+interface ToggleSwitchProps {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}
+
+const ToggleSwitch: React.FC<ToggleSwitchProps> = ({ checked, onChange }) => (
+  <label className="toggle-switch">
+    <input
+      type="checkbox"
+      checked={checked}
+      onChange={(e) => onChange(e.target.checked)}
+    />
+    <span className="toggle-slider" />
+  </label>
+);
+
+export const SettingsApp: React.FC = () => {
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [activeNav, setActiveNav] = useState<NavKey>("fences");
+  const [newFenceTitle, setNewFenceTitle] = useState("");
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
+
+  const persistConfig = useCallback((next: AppConfig) => {
+    setConfig(next);
+    invoke("save_app_config", { config: next }).catch(console.error);
+  }, []);
+
+  useEffect(() => {
+    document.body.classList.add("settings-mode");
+    invoke<AppConfig>("load_app_config").then((cfg) => {
+      setConfig(cfg);
+    });
+
+    const unlistenPromise = listen<AppConfig>("config-updated", (event) => {
+      setConfig(event.payload);
+    });
+
+    return () => {
+      document.body.classList.remove("settings-mode");
+      unlistenPromise.then((u) => u());
+    };
+  }, []);
+
+  if (!config) {
+    return <div className="settings-loading">正在加载配置...</div>;
+  }
+
+  const getTopRightSpawnPos = (width: number, existingCount: number) => {
+    const screenW = window.screen.availWidth || 1920;
+    const x = Math.max(16, screenW - width - 16 - (existingCount % 3) * 24);
+    const y = 16 + (existingCount % 4) * 32;
+    return { x, y };
+  };
+
+  const handleCreateFence = () => {
+    const idx = config.fences.length + 1;
+    const title = newFenceTitle.trim() || `分区 ${idx}`;
+    const tabId = `tab-${Date.now()}`;
+    const width = 340;
+    const { x, y } = getTopRightSpawnPos(width, config.fences.length);
+    const newFence: Fence = {
+      id: `fence-${Date.now()}`,
+      x,
+      y,
+      width,
+      height: 280,
+      collapsed: false,
+      color: "rgba(10, 14, 22, 0.72)",
+      tabs: [
+        {
+          id: tabId,
+          title,
+          mapped_path: null,
+          item_paths: [],
+        },
+      ],
+      active_tab_id: tabId,
+      view_mode: "grid",
+      locked: false,
+    };
+    persistConfig({ ...config, fences: [...config.fences, newFence] });
+    setNewFenceTitle("");
+  };
+
+  const handleAddTabToFence = (fenceId: string, mappedPath: string | null = null) => {
+    const nextFences = config.fences.map((f) => {
+      if (f.id !== fenceId) return f;
+      const tabId = `tab-${Date.now()}`;
+      const label = mappedPath
+        ? mappedPath.split(/[\\/]/).filter(Boolean).pop() || mappedPath
+        : `标签 ${f.tabs.length + 1}`;
+      const newTab: FenceTab = {
+        id: tabId,
+        title: label,
+        mapped_path: mappedPath,
+        item_paths: [],
+      };
+      return {
+        ...f,
+        tabs: [...f.tabs, newTab],
+        active_tab_id: tabId,
+      };
+    });
+    persistConfig({ ...config, fences: nextFences });
+  };
+
+  const handleMapFolderAsFence = async (targetFenceId?: string) => {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: "选择要映射到桌面的文件夹（如 D:\\ 或 E:\\ 目录）",
+    });
+    if (typeof selected === "string" && selected.length > 0) {
+      if (targetFenceId) {
+        handleAddTabToFence(targetFenceId, selected);
+        return;
+      }
+      const folderName =
+        selected.split(/[\\/]/).filter(Boolean).pop() || selected;
+      const tabId = `tab-${Date.now()}`;
+      const width = 340;
+      const { x, y } = getTopRightSpawnPos(width, config.fences.length);
+      const newFence: Fence = {
+        id: `fence-map-${Date.now()}`,
+        x,
+        y,
+        width,
+        height: 280,
+        collapsed: false,
+        color: "rgba(10, 14, 22, 0.72)",
+        tabs: [
+          {
+            id: tabId,
+            title: folderName,
+            mapped_path: selected,
+            item_paths: [],
+          },
+        ],
+        active_tab_id: tabId,
+        view_mode: "list",
+        locked: false,
+      };
+      persistConfig({ ...config, fences: [...config.fences, newFence] });
+    }
+  };
+
+  const restorePathsToDesktop = async (paths: string[]) => {
+    for (const p of paths) {
+      try {
+        await invoke("restore_to_desktop", { path: p });
+      } catch {
+        // ignore non-vault paths
+      }
+    }
+  };
+
+  const handleDeleteFence = async (fenceId: string) => {
+    const target = config.fences.find((f) => f.id === fenceId);
+    if (target) {
+      const paths = target.tabs
+        .filter((t) => !t.mapped_path)
+        .flatMap((t) => t.item_paths);
+      await restorePathsToDesktop(paths);
+    }
+    persistConfig({
+      ...config,
+      fences: config.fences.filter((f) => f.id !== fenceId),
+    });
+  };
+
+  const handleDeleteTab = async (fenceId: string, tabId: string) => {
+    const targetFence = config.fences.find((f) => f.id === fenceId);
+    const targetTab = targetFence?.tabs.find((t) => t.id === tabId);
+    if (targetTab && !targetTab.mapped_path) {
+      await restorePathsToDesktop(targetTab.item_paths);
+    }
+    const nextFences = config.fences
+      .map((f) => {
+        if (f.id !== fenceId) return f;
+        const remaining = f.tabs.filter((t) => t.id !== tabId);
+        if (remaining.length === 0) return null;
+        return {
+          ...f,
+          tabs: remaining,
+          active_tab_id:
+            f.active_tab_id === tabId ? remaining[0].id : f.active_tab_id,
+        };
+      })
+      .filter((f): f is Fence => f !== null);
+    persistConfig({ ...config, fences: nextFences });
+  };
+
+  const handleToggleAutoStart = async (enabled: boolean) => {
+    try {
+      await invoke("set_auto_start", { enabled });
+      persistConfig({ ...config, auto_start: enabled });
+    } catch (err) {
+      console.error("Failed to set auto start:", err);
+    }
+  };
+
+  const handleToggleNativeIcons = (hide: boolean) => {
+    invoke("toggle_native_icons", { visible: !hide }).catch(console.error);
+    persistConfig({ ...config, hide_native_icons: hide });
+  };
+
+  const handleClearAllFences = async () => {
+    setShowClearConfirm(false);
+    try {
+      await invoke("restore_all_vault_files");
+    } catch {
+      const allPaths = config.fences.flatMap((f) =>
+        f.tabs.filter((t) => !t.mapped_path).flatMap((t) => t.item_paths)
+      );
+      await restorePathsToDesktop(allPaths);
+    }
+    persistConfig({ ...config, fences: [], rules: [] });
+  };
+
+  return (
+    <div className="settings-shell">
+      <aside className="settings-sidebar">
+        <div className="brand">
+          <img src={appIcon} alt="DeskBox" className="brand-icon" />
+          <div>
+            <div className="brand-title">DeskBox 桌盒</div>
+            <div className="brand-sub">控制中心 v1.0.0</div>
+          </div>
+        </div>
+
+        <nav className="nav-list">
+          <button
+            className={`nav-item ${activeNav === "fences" ? "active" : ""}`}
+            onClick={() => setActiveNav("fences")}
+          >
+            <LayoutGrid size={16} /> 分区与标签管理
+          </button>
+          <button
+            className={`nav-item ${activeNav === "settings" ? "active" : ""}`}
+            onClick={() => setActiveNav("settings")}
+          >
+            <Settings size={16} /> 桌面与隐私设置
+          </button>
+        </nav>
+
+        <div className="sidebar-footer">
+          <p className="hint-text">
+            关闭本窗口会最小化到右下角托盘，桌面分区继续在后台运行。
+          </p>
+        </div>
+      </aside>
+
+      <main className="settings-content">
+        {activeNav === "fences" && (
+          <section className="settings-section">
+            <div className="section-header">
+              <h2>分区与子标签管理</h2>
+              <p>按需添加桌面分区或映射文件夹，支持直接拖入文件与多 Tab 切换。</p>
+            </div>
+
+            <div className="quick-bar">
+              <input
+                type="text"
+                placeholder="输入新分区名称（如：常用软件、工作文档）"
+                value={newFenceTitle}
+                onChange={(e) => setNewFenceTitle(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && handleCreateFence()}
+              />
+              <button className="primary-btn" onClick={handleCreateFence}>
+                <Plus size={15} /> 新建桌面分区
+              </button>
+              <button
+                className="secondary-btn"
+                onClick={() => handleMapFolderAsFence()}
+              >
+                <FolderPlus size={15} /> 映射本地文件夹
+              </button>
+            </div>
+
+            {config.fences.length === 0 ? (
+              <div className="empty-state">
+                <LayoutGrid size={36} opacity={0.4} />
+                <h3>当前还没有桌面分区</h3>
+                <p>点击上方“新建桌面分区”或“映射本地文件夹”开始自由定制你的桌面。</p>
+              </div>
+            ) : (
+              <div className="fence-manage-list">
+                {config.fences.map((fence, idx) => (
+                  <div key={fence.id} className="fence-manage-card">
+                    <div className="fence-manage-top">
+                      <div className="fence-manage-title">
+                        <strong>分区 #{idx + 1}</strong>
+                        <span className="badge">{fence.tabs.length} 个标签页</span>
+                      </div>
+                      <div className="fence-manage-btns">
+                        <button
+                          className="small-btn"
+                          onClick={() => handleAddTabToFence(fence.id, null)}
+                        >
+                          + 桌面子标签
+                        </button>
+                        <button
+                          className="small-btn"
+                          onClick={() => handleMapFolderAsFence(fence.id)}
+                        >
+                          + 映射子标签
+                        </button>
+                        <button
+                          className="icon-btn danger"
+                          title="解散此分区"
+                          onClick={() => handleDeleteFence(fence.id)}
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="tab-chips">
+                      {fence.tabs.map((tab) => (
+                        <div key={tab.id} className="tab-chip">
+                          <span>
+                            {tab.title}
+                            {tab.mapped_path ? " (映射)" : ` (${tab.item_paths.length})`}
+                          </span>
+                          <button
+                            title="移除该标签"
+                            onClick={() => handleDeleteTab(fence.id, tab.id)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {activeNav === "settings" && (
+          <section className="settings-section">
+            <div className="section-header">
+              <h2>桌面与隐私设置</h2>
+              <p>控制开机启动、快捷方式箭头、双击隐藏、透明度与窗口层级。</p>
+            </div>
+
+            <div className="setting-group-label">通用设置</div>
+            <div className="setting-group-card">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">开机自动启动</div>
+                  <div className="setting-desc">
+                    登录 Windows 时自动在后台启动桌面分区整理（当前用户启动项）
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={Boolean(config.auto_start)}
+                  onChange={handleToggleAutoStart}
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">显示快捷方式小箭头</div>
+                  <div className="setting-desc">
+                    关闭后，分区内的软件快捷方式图标将去除左下角小箭头
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.show_shortcut_arrow ?? true}
+                  onChange={(checked) =>
+                    persistConfig({ ...config, show_shortcut_arrow: checked })
+                  }
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">双击隐藏桌面图标及桌面分区</div>
+                  <div className="setting-desc">
+                    双击桌面空白处一键隐藏或恢复所有桌面图标与分区卡片
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.double_click_hide_desktop ?? true}
+                  onChange={(checked) =>
+                    persistConfig({ ...config, double_click_hide_desktop: checked })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="setting-group-label">外观与显示</div>
+            <div className="setting-group-card">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">分区背景透明度</div>
+                  <div className="setting-desc">
+                    实时调节所有桌面分区的磨砂背景不透明度
+                  </div>
+                </div>
+                <div className="opacity-control">
+                  <input
+                    type="range"
+                    min={10}
+                    max={100}
+                    step={1}
+                    value={Math.round((config.fence_opacity ?? 0.72) * 100)}
+                    onChange={(e) =>
+                      persistConfig({
+                        ...config,
+                        fence_opacity: Number(e.target.value) / 100,
+                      })
+                    }
+                  />
+                  <span className="opacity-value">
+                    {Math.round((config.fence_opacity ?? 0.72) * 100)}%
+                  </span>
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">隐藏所有桌面分区（隐私模式）</div>
+                  <div className="setting-desc">
+                    临时隐藏桌面上的所有分区卡片，随时可在此恢复
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.fences_hidden}
+                  onChange={(checked) =>
+                    persistConfig({ ...config, fences_hidden: checked })
+                  }
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">隐藏 Windows 原生桌面图标</div>
+                  <div className="setting-desc">
+                    隐藏系统默认桌面图标，由分区卡片接管展示（退出时自动恢复）
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.hide_native_icons}
+                  onChange={handleToggleNativeIcons}
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">分区窗口始终贴合桌面底层</div>
+                  <div className="setting-desc">
+                    分区仅显示在桌面壁纸层，不会遮挡其他正在使用的软件窗口
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.always_on_bottom}
+                  onChange={(checked) =>
+                    persistConfig({ ...config, always_on_bottom: checked })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="setting-group-label">数据管理</div>
+            <div className="setting-group-card danger-card">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">清空所有分区</div>
+                  <div className="setting-desc">
+                    恢复为空白初始状态，并将已收纳的桌面文件全部安全还原回桌面
+                  </div>
+                </div>
+                <button
+                  className="danger-btn"
+                  onClick={() => setShowClearConfirm(true)}
+                >
+                  清空重置
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+      </main>
+
+      {showClearConfirm && (
+        <div
+          className="confirm-backdrop"
+          onClick={() => setShowClearConfirm(false)}
+        >
+          <div className="confirm-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="confirm-header">
+              <div className="confirm-icon">
+                <AlertTriangle size={20} />
+              </div>
+              <div>
+                <h3>确认清空所有分区？</h3>
+                <p>
+                  此操作将解散所有桌面分区与子标签，并将已收纳的桌面文件全部安全还原回桌面（不会删除任何磁盘文件）。
+                </p>
+              </div>
+            </div>
+            <div className="confirm-actions">
+              <button
+                className="secondary-btn"
+                onClick={() => setShowClearConfirm(false)}
+              >
+                取消
+              </button>
+              <button className="danger-btn solid" onClick={handleClearAllFences}>
+                确认清空并还原
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
