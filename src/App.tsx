@@ -391,30 +391,27 @@ export const App: React.FC = () => {
       });
     };
     window.addEventListener("resize", handleResize);
+    invoke<{ width: number; height: number }>("get_overlay_bounds")
+      .then((bounds) => {
+        if (bounds.width > 0 && bounds.height > 0) {
+          setViewportSize((prev) => ({
+            width: Math.max(prev.width, bounds.width),
+            height: Math.max(prev.height, bounds.height),
+          }));
+        }
+      })
+      .catch(() => {});
     return () => window.removeEventListener("resize", handleResize);
   }, []);
 
-  // Ensure every fence stays within the visible overlay viewport
+  // Ensure every fence stays within the visible overlay viewport visually
+  // without overwriting persisted coordinates during transient startup sizing
   const visibleFences = useMemo(() => {
     if (!config) return [];
     return config.fences.map((f) =>
       clampFenceToViewport(f, viewportSize.width, viewportSize.height)
     );
   }, [config, viewportSize]);
-
-  // Persist clamped positions back when out-of-bounds fences are detected
-  useEffect(() => {
-    if (!config || viewportSize.width < 320 || viewportSize.height < 240) {
-      return;
-    }
-    const changed = config.fences.some(
-      (f, idx) =>
-        f.x !== visibleFences[idx]?.x || f.y !== visibleFences[idx]?.y
-    );
-    if (changed) {
-      persistConfig({ ...config, fences: visibleFences });
-    }
-  }, [config, visibleFences, viewportSize, persistConfig]);
 
   // Sync clickable hit-test regions to Rust
   useEffect(() => {
