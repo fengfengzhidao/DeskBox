@@ -86,6 +86,10 @@ pub struct AppConfig {
     pub hide_fence_controls: bool,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
+    #[serde(default)]
+    pub proxy_enabled: bool,
+    #[serde(default)]
+    pub proxy_url: String,
 }
 
 impl Default for AppConfig {
@@ -105,6 +109,8 @@ impl Default for AppConfig {
             icon_size: default_icon_size(),
             hide_fence_controls: false,
             theme_mode: default_theme_mode(),
+            proxy_enabled: false,
+            proxy_url: String::new(),
         }
     }
 }

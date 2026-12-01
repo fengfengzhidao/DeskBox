@@ -81,14 +81,54 @@ fn pick_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
     }
 }
 
-pub fn check_for_updates() -> Result<UpdateInfo, String> {
+fn build_http_agent(
+    proxy_url: Option<&str>,
+    connect_secs: u64,
+    read_secs: u64,
+) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(connect_secs))
+        .timeout_read(Duration::from_secs(read_secs));
+
+    if let Some(raw) = proxy_url {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let normalized = if trimmed.contains("://") {
+                trimmed.to_string()
+            } else {
+                format!("http://{}", trimmed)
+            };
+            let proxy = ureq::Proxy::new(&normalized)
+                .map_err(|e| format!("代理地址格式无效（{}）：{}", normalized, e))?;
+            builder = builder.proxy(proxy);
+        }
+    }
+
+    Ok(builder.build())
+}
+
+pub fn test_github_connection(proxy_url: Option<&str>) -> Result<String, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let ua = format!("DeskBox/{}", current);
+    let agent = build_http_agent(proxy_url, 10, 15)?;
+    let started = Instant::now();
+
+    agent
+        .get(REPO_LATEST_RELEASE_API)
+        .set("User-Agent", &ua)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("连接 GitHub 失败：{}", e))?;
+
+    let elapsed_ms = started.elapsed().as_millis();
+    Ok(format!("连接 GitHub 成功（延迟 {}ms）", elapsed_ms))
+}
+
+pub fn check_for_updates(proxy_url: Option<&str>) -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let ua = format!("DeskBox/{}", current);
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(15))
-        .build();
+    let agent = build_http_agent(proxy_url, 10, 15)?;
 
     let resp = agent
         .get(REPO_LATEST_RELEASE_API)
@@ -125,6 +165,7 @@ pub fn download_and_install_update(
     app: &AppHandle,
     download_url: &str,
     asset_name: &str,
+    proxy_url: Option<&str>,
 ) -> Result<(), String> {
     let current = env!("CARGO_PKG_VERSION");
     let ua = format!("DeskBox/{}", current);
@@ -139,10 +180,7 @@ pub fn download_and_install_update(
     fs::create_dir_all(&update_dir).map_err(|e| format!("创建临时目录失败：{}", e))?;
     let target_path = update_dir.join(safe_name);
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(60))
-        .build();
+    let agent = build_http_agent(proxy_url, 15, 60)?;
 
     let resp = agent
         .get(download_url)

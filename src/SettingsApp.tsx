@@ -7,7 +7,9 @@ import {
   Check,
   Download,
   ExternalLink,
+  FolderOpen,
   FolderPlus,
+  Globe,
   LayoutGrid,
   Monitor,
   Moon,
@@ -16,6 +18,7 @@ import {
   Settings,
   Sun,
   Trash2,
+  Wifi,
 } from "lucide-react";
 import appIcon from "./assets/app-icon.png";
 import {
@@ -30,7 +33,7 @@ import { computeNewFencePosition } from "./utils/snap";
 import { useResolvedTheme } from "./utils/systemTheme";
 import { FENCE_THEMES, getSelectedThemeId } from "./utils/themes";
 
-type NavKey = "fences" | "settings";
+type NavKey = "fences" | "settings" | "proxy";
 
 interface ToggleSwitchProps {
   checked: boolean;
@@ -61,6 +64,30 @@ export const SettingsApp: React.FC = () => {
     null
   );
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [proxyUrlDraft, setProxyUrlDraft] = useState("");
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [savingProxy, setSavingProxy] = useState(false);
+  const [proxyJustSaved, setProxyJustSaved] = useState(false);
+  const [settingsToast, setSettingsToast] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const toastTimerRef = React.useRef<number | null>(null);
+  const savedBtnTimerRef = React.useRef<number | null>(null);
+
+  const showSettingsToast = useCallback((message: string, ok = true) => {
+    setSettingsToast({ ok, message });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setSettingsToast(null);
+    }, 2200);
+  }, []);
 
   const themeMode: ThemeMode = config?.theme_mode ?? "system";
   const resolvedTheme = useResolvedTheme(themeMode);
@@ -115,6 +142,7 @@ export const SettingsApp: React.FC = () => {
     document.body.classList.add("settings-mode");
     invoke<AppConfig>("load_app_config").then((cfg) => {
       setConfig(cfg);
+      setProxyUrlDraft(cfg.proxy_url ?? "");
     });
 
     const unlistenPromise = listen<AppConfig>("config-updated", (event) => {
@@ -349,6 +377,39 @@ export const SettingsApp: React.FC = () => {
     });
   };
 
+  const handleSaveProxy = async (
+    nextUrl = proxyUrlDraft.trim(),
+    nextEnabled = Boolean(config.proxy_enabled)
+  ) => {
+    setSavingProxy(true);
+    try {
+      const nextCfg: AppConfig = {
+        ...config,
+        proxy_enabled: nextEnabled,
+        proxy_url: nextUrl,
+      };
+      await invoke("save_app_config", { config: nextCfg });
+      setConfig(nextCfg);
+      setProxyJustSaved(true);
+      if (savedBtnTimerRef.current !== null) {
+        window.clearTimeout(savedBtnTimerRef.current);
+      }
+      savedBtnTimerRef.current = window.setTimeout(() => {
+        setProxyJustSaved(false);
+      }, 1800);
+      showSettingsToast(
+        nextEnabled && nextUrl
+          ? `代理配置已保存（${nextUrl}）`
+          : "代理配置已保存",
+        true
+      );
+    } catch (err) {
+      showSettingsToast(`保存代理配置失败：${String(err)}`, false);
+    } finally {
+      setSavingProxy(false);
+    }
+  };
+
   const handleClearAllFences = async () => {
     setShowClearConfirm(false);
     try {
@@ -369,7 +430,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.3.2</div>
+            <div className="brand-sub">控制中心 v1.3.3</div>
           </div>
         </div>
 
@@ -388,6 +449,16 @@ export const SettingsApp: React.FC = () => {
             <span>桌面与隐私设置</span>
             {updateInfo?.has_update && (
               <span className="nav-update-dot" title="发现新版本" />
+            )}
+          </button>
+          <button
+            className={`nav-item ${activeNav === "proxy" ? "active" : ""}`}
+            onClick={() => setActiveNav("proxy")}
+          >
+            <Globe size={16} />
+            <span>网络代理</span>
+            {config.proxy_enabled && (
+              <span className="nav-proxy-dot" title="已启用代理" />
             )}
           </button>
         </nav>
@@ -727,7 +798,7 @@ export const SettingsApp: React.FC = () => {
               <div className="setting-row">
                 <div className="setting-info">
                   <div className="setting-title">
-                    当前版本 v{updateInfo?.current_version ?? "1.3.2"}
+                    当前版本 v{updateInfo?.current_version ?? "1.3.3"}
                     {updateInfo?.has_update && (
                       <span className="update-new-badge">
                         新版本 v{updateInfo.latest_version}
@@ -818,7 +889,24 @@ export const SettingsApp: React.FC = () => {
             </div>
 
             <div className="setting-group-label">数据管理</div>
-            <div className="setting-group-card danger-card">
+            <div className="setting-group-card">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">桌面备份图标目录（本地收纳仓）</div>
+                  <div className="setting-desc">
+                    打开本地 vault 收纳目录，随时查看拖入分区后安全备份的全部桌面图标与文件
+                  </div>
+                </div>
+                <button
+                  className="secondary-btn"
+                  onClick={() => invoke("open_vault_dir").catch(console.error)}
+                >
+                  <FolderOpen size={14} /> 打开备份目录
+                </button>
+              </div>
+            </div>
+
+            <div className="setting-group-card danger-card" style={{ marginTop: 12 }}>
               <div className="setting-row">
                 <div className="setting-info">
                   <div className="setting-title">清空所有分区</div>
@@ -836,7 +924,148 @@ export const SettingsApp: React.FC = () => {
             </div>
           </section>
         )}
+
+        {activeNav === "proxy" && (
+          <section className="settings-section">
+            <div className="section-header">
+              <h2>网络代理设置</h2>
+              <p>
+                配置 HTTP / HTTPS / SOCKS5 代理，用于加速从 GitHub Releases 检查更新与下载安装包。
+              </p>
+            </div>
+
+            <div className="setting-group-label">代理配置</div>
+            <div className="setting-group-card">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">启用网络代理</div>
+                  <div className="setting-desc">
+                    开启后，软件内检查更新和下载安装包将通过下方代理服务器连接 GitHub
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={Boolean(config.proxy_enabled)}
+                  onChange={(checked) => {
+                    setProxyTestResult(null);
+                    persistConfig({
+                      ...config,
+                      proxy_enabled: checked,
+                      proxy_url: proxyUrlDraft.trim(),
+                    });
+                  }}
+                />
+              </div>
+
+              <div className="proxy-form-block">
+                <label className="proxy-field-label" htmlFor="proxy-url-input">
+                  代理服务器地址
+                </label>
+                <div className="proxy-input-row">
+                  <input
+                    id="proxy-url-input"
+                    type="text"
+                    className="proxy-input"
+                    placeholder="例如：http://127.0.0.1:7897 或 socks5://127.0.0.1:7897"
+                    value={proxyUrlDraft}
+                    onChange={(e) => {
+                      setProxyUrlDraft(e.target.value);
+                      setProxyJustSaved(false);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        handleSaveProxy();
+                      }
+                    }}
+                  />
+                  <button
+                    className={`primary-btn ${proxyJustSaved ? "btn-saved" : ""}`}
+                    disabled={savingProxy}
+                    onClick={() => handleSaveProxy()}
+                  >
+                    {proxyJustSaved ? (
+                      <>
+                        <Check size={14} /> 已保存
+                      </>
+                    ) : savingProxy ? (
+                      "保存中..."
+                    ) : (
+                      "保存"
+                    )}
+                  </button>
+                </div>
+
+                <div className="proxy-presets">
+                  <span className="proxy-presets-label">常用本地代理：</span>
+                  {[
+                    { label: "Clash Verge (7897)", url: "http://127.0.0.1:7897" },
+                    { label: "Clash (7890)", url: "http://127.0.0.1:7890" },
+                    { label: "v2rayN (10809)", url: "http://127.0.0.1:10809" },
+                    { label: "SOCKS5 (7897)", url: "socks5://127.0.0.1:7897" },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      className="small-btn"
+                      onClick={() => {
+                        setProxyUrlDraft(preset.url);
+                        setProxyTestResult(null);
+                        handleSaveProxy(preset.url, true);
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="proxy-actions-row">
+                  <button
+                    className="secondary-btn"
+                    disabled={testingProxy}
+                    onClick={async () => {
+                      setTestingProxy(true);
+                      setProxyTestResult(null);
+                      const trimmed = proxyUrlDraft.trim();
+                      persistConfig({ ...config, proxy_url: trimmed });
+                      try {
+                        const msg = await invoke<string>("test_network_proxy", {
+                          proxyEnabled: Boolean(config.proxy_enabled),
+                          proxyUrl: trimmed,
+                        });
+                        setProxyTestResult({ ok: true, message: msg });
+                      } catch (err) {
+                        setProxyTestResult({ ok: false, message: String(err) });
+                      } finally {
+                        setTestingProxy(false);
+                      }
+                    }}
+                  >
+                    <Wifi size={14} />
+                    {testingProxy ? "正在测试 GitHub 连接..." : "测试 GitHub 连接"}
+                  </button>
+                </div>
+
+                {proxyTestResult && (
+                  <div
+                    className={`proxy-test-banner ${
+                      proxyTestResult.ok ? "ok" : "err"
+                    }`}
+                  >
+                    {proxyTestResult.message}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
       </main>
+
+      {settingsToast && (
+        <div
+          className={`settings-toast ${settingsToast.ok ? "ok" : "err"}`}
+        >
+          {settingsToast.ok && <Check size={14} />}
+          <span>{settingsToast.message}</span>
+        </div>
+      )}
 
       {showClearConfirm && (
         <div

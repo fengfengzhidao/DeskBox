@@ -135,6 +135,14 @@ fn rename_item(path: String, new_name: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn open_vault_dir(app: AppHandle) -> Result<String, String> {
+    let vault = fs_ops::vault_root(&app);
+    let vault_str = vault.to_string_lossy().to_string();
+    fs_ops::open_shell_item(&vault_str)?;
+    Ok(vault_str)
+}
+
+#[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
     fs_ops::reveal_in_explorer(&path)
 }
@@ -249,11 +257,44 @@ fn get_overlay_bounds(app: AppHandle) -> OverlayBounds {
     desktop_layer::get_overlay_bounds(&app)
 }
 
+fn active_proxy_url(app: &AppHandle) -> Option<String> {
+    let cfg = rules::load_config(app);
+    if cfg.proxy_enabled {
+        let trimmed = cfg.proxy_url.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
 #[tauri::command]
-async fn check_for_updates() -> Result<UpdateInfo, String> {
-    tauri::async_runtime::spawn_blocking(updater::check_for_updates)
+async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
+    let proxy = active_proxy_url(&app);
+    tauri::async_runtime::spawn_blocking(move || updater::check_for_updates(proxy.as_deref()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn test_network_proxy(
+    proxy_enabled: bool,
+    proxy_url: String,
+) -> Result<String, String> {
+    let proxy = if proxy_enabled {
+        let trimmed = proxy_url.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("请输入代理地址后再测试".to_string());
+        }
+        Some(trimmed)
+    } else {
+        None
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::test_github_connection(proxy.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -262,8 +303,9 @@ async fn download_and_install_update(
     download_url: String,
     asset_name: String,
 ) -> Result<(), String> {
+    let proxy = active_proxy_url(&app);
     tauri::async_runtime::spawn_blocking(move || {
-        updater::download_and_install_update(&app, &download_url, &asset_name)
+        updater::download_and_install_update(&app, &download_url, &asset_name, proxy.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -400,6 +442,7 @@ pub fn run() {
             paste_files_from_clipboard,
             create_new_entry,
             rename_item,
+            open_vault_dir,
             reveal_in_explorer,
             path_exists,
             show_native_context_menu,
@@ -414,6 +457,7 @@ pub fn run() {
             toggle_native_icons,
             get_overlay_bounds,
             check_for_updates,
+            test_network_proxy,
             download_and_install_update,
         ])
         .run(tauri::generate_context!())

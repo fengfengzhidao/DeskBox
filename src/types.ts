@@ -57,6 +57,8 @@ export interface AppConfig {
   icon_size?: number;
   hide_fence_controls?: boolean;
   theme_mode?: ThemeMode;
+  proxy_enabled?: boolean;
+  proxy_url?: string;
 }
 
 export interface HitRect {

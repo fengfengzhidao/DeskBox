@@ -774,7 +774,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                   ) : (
                     <span className="fence-tab-title">{tab.title}</span>
                   )}
-                  {fence.tabs.length > 1 && !fence.collapsed && (
+                  {fence.tabs.length > 1 && !fence.collapsed && !hideControls && (
                     <button
                       className="tab-close-btn"
                       title="关闭标签"

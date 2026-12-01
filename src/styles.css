@@ -2080,3 +2080,172 @@ body.settings-light .confirm-header p {
 .app-theme-light .move-progress-size {
   color: #64748b;
 }
+
+
+/* ===== Network Proxy Settings ===== */
+.nav-proxy-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.75);
+  margin-left: auto;
+}
+
+.proxy-form-block {
+  padding: 14px 16px 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.proxy-field-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.proxy-input-row {
+  display: flex;
+  gap: 8px;
+}
+
+.proxy-input {
+  flex: 1;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #1e293b;
+  color: #f8fafc;
+  font-size: 13px;
+  outline: none;
+}
+
+.proxy-input:focus {
+  border-color: #3b82f6;
+}
+
+.proxy-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.proxy-presets-label {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.proxy-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.proxy-saved-hint {
+  font-size: 12px;
+  color: #34d399;
+}
+
+.proxy-test-banner {
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.proxy-test-banner.ok {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+}
+
+.proxy-test-banner.err {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+}
+
+body.settings-light .proxy-form-block {
+  border-top-color: #f1f5f9;
+}
+
+body.settings-light .proxy-field-label {
+  color: #334155;
+}
+
+body.settings-light .proxy-input {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+body.settings-light .proxy-presets-label {
+  color: #64748b;
+}
+
+body.settings-light .proxy-saved-hint {
+  color: #059669;
+}
+
+body.settings-light .proxy-test-banner.ok {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.3);
+  color: #047857;
+}
+
+body.settings-light .proxy-test-banner.err {
+  background: rgba(239, 68, 68, 0.1);
+  border-color: rgba(239, 68, 68, 0.3);
+  color: #b91c1c;
+}
+
+
+.primary-btn.btn-saved {
+  background: #10b981;
+}
+
+.primary-btn.btn-saved:hover {
+  background: #059669;
+}
+
+.settings-toast {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(12px);
+  z-index: 400;
+  animation: toastFadeIn 0.16s ease-out;
+}
+
+.settings-toast.ok {
+  background: rgba(16, 185, 129, 0.94);
+  color: #ffffff;
+}
+
+.settings-toast.err {
+  background: rgba(220, 38, 38, 0.94);
+  color: #ffffff;
+}
+
+@keyframes toastFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
