@@ -40,11 +40,11 @@ mod win32_impl {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetWindowLongPtrW, IsIconic,
-        IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-        GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
+        EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
+        GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM, HWND_TOP,
+        SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+        SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -136,6 +136,74 @@ mod win32_impl {
         unsafe {
             if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                 setup_desktop_overlay(window, always_on_bottom);
+            }
+        }
+    }
+
+    fn is_desktop_shell_class(hwnd: HWND) -> bool {
+        unsafe {
+            let mut cls_buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+            if len == 0 {
+                return false;
+            }
+            let cls = String::from_utf16_lossy(&cls_buf[..len]);
+            matches!(cls.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView")
+        }
+    }
+
+    /// Keep the desktop overlay pinned beneath normal application windows whenever
+    /// focus is on another app, preventing the overlay from floating over active software.
+    pub fn enforce_bottom_z_order(
+        window: &WebviewWindow,
+        last_fg: &mut isize,
+        periodic_check: bool,
+    ) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            let fg = GetForegroundWindow();
+            let fg_raw = fg.0 as isize;
+            let fg_changed = fg_raw != *last_fg;
+            *last_fg = fg_raw;
+
+            // Do not fight focus while the user is actively interacting inside a fence
+            // (e.g. inline rename, search box, or keyboard shortcuts)
+            if fg == hwnd {
+                return;
+            }
+
+            if !fg_changed && !periodic_check {
+                return;
+            }
+
+            // Check if any visible non-desktop window currently sits behind our overlay
+            let mut needs_sink = fg_changed;
+            if !needs_sink {
+                let mut next = GetWindow(hwnd, GW_HWNDNEXT).unwrap_or_default();
+                let mut steps = 0;
+                while !next.0.is_null() && steps < 24 {
+                    steps += 1;
+                    if IsWindowVisible(next).as_bool() && !is_desktop_shell_class(next) {
+                        needs_sink = true;
+                        break;
+                    }
+                    next = GetWindow(next, GW_HWNDNEXT).unwrap_or_default();
+                }
+            }
+
+            if needs_sink {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
         }
     }
@@ -339,12 +407,22 @@ pub fn init_desktop_layer(
 
     std::thread::spawn(move || {
         let mut last_ignored: Option<bool> = None;
+        #[cfg(windows)]
+        let mut last_fg: isize = 0;
+        #[cfg(windows)]
+        let mut z_tick: u32 = 0;
         loop {
             std::thread::sleep(Duration::from_millis(35));
 
             let is_bottom = *bottom_flag.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(windows)]
-            win32_impl::ensure_overlay_visible(&window, is_bottom);
+            {
+                win32_impl::ensure_overlay_visible(&window, is_bottom);
+                if is_bottom {
+                    z_tick = z_tick.wrapping_add(1);
+                    win32_impl::enforce_bottom_z_order(&window, &mut last_fg, z_tick % 10 == 0);
+                }
+            }
 
             let is_enabled = *enabled.lock().unwrap_or_else(|e| e.into_inner());
             if !is_enabled {
