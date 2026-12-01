@@ -614,14 +614,24 @@ fn stash_desktop_file_with_dirs(
     };
 
     let is_dir = src.is_dir();
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let slot_dir = vault_dir.join(format!("slot-{}", stamp));
-    fs::create_dir_all(&slot_dir).map_err(|e| format!("创建收纳目录失败: {}", e))?;
+    fs::create_dir_all(vault_dir).map_err(|e| format!("创建收纳目录失败: {}", e))?;
 
-    let dest = slot_dir.join(file_name);
+    let file_name_str = file_name.to_string_lossy();
+    let direct_dest = vault_dir.join(file_name);
+    let use_direct = !direct_dest.exists() && !file_name_str.starts_with("slot-");
+
+    let (dest, created_slot): (PathBuf, Option<PathBuf>) = if use_direct {
+        (direct_dest, None)
+    } else {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let slot_dir = vault_dir.join(format!("slot-{}", stamp));
+        fs::create_dir_all(&slot_dir).map_err(|e| format!("创建收纳目录失败: {}", e))?;
+        (slot_dir.join(file_name), Some(slot_dir))
+    };
+
     match fs::rename(&src, &dest) {
         Ok(()) => {
             notify_shell_path_change(&src, is_dir, false);
@@ -629,8 +639,10 @@ fn stash_desktop_file_with_dirs(
         }
         Err(_) => {
             // Folder/file is likely locked by another running app (e.g. Explorer/VSCode/WPS).
-            // Clean up empty slot and hide it on the Desktop via FILE_ATTRIBUTE_HIDDEN instead.
-            let _ = fs::remove_dir(&slot_dir);
+            // Clean up empty slot (if created) and hide it on the Desktop via FILE_ATTRIBUTE_HIDDEN instead.
+            if let Some(slot_dir) = created_slot {
+                let _ = fs::remove_dir(&slot_dir);
+            }
             let _ = set_path_hidden_attr(&src, true);
             Ok(raw_path.to_string())
         }
@@ -842,33 +854,48 @@ pub fn restore_to_desktop(
     Ok(restored)
 }
 
-/// Restore EVERY file/folder currently sitting in the vault back to the user's Desktop.
-pub fn restore_all_vault_files(app: &AppHandle) -> Result<usize, String> {
-    let root = vault_root(app);
+/// Core testable restore-all logic: restores flat files/folders in `vault_dir`
+/// as well as legacy/conflict items nested inside `slot-*` subdirectories.
+fn restore_all_vault_files_with_dirs(
+    user_desktop: &Path,
+    vault_dir: &Path,
+) -> Result<usize, String> {
     let mut restored_count = 0usize;
-    let Ok(slots) = fs::read_dir(&root) else {
+    let Ok(entries) = fs::read_dir(vault_dir) else {
         return Ok(0);
     };
-    for slot_entry in slots.flatten() {
-        let slot_path = slot_entry.path();
-        if slot_path.is_dir() {
-            if let Ok(files) = fs::read_dir(&slot_path) {
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let is_slot_dir = entry_path.is_dir()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("slot-");
+
+        if is_slot_dir {
+            if let Ok(files) = fs::read_dir(&entry_path) {
                 for file_entry in files.flatten() {
                     let file_str = file_entry.path().to_string_lossy().to_string();
-                    if restore_to_desktop(app, &file_str, false).is_ok() {
+                    if restore_to_desktop_with_dirs(&file_str, user_desktop, vault_dir).is_ok() {
                         restored_count += 1;
                     }
                 }
             }
-            let _ = fs::remove_dir(&slot_path);
+            let _ = fs::remove_dir(&entry_path);
         } else {
-            let file_str = slot_path.to_string_lossy().to_string();
-            if restore_to_desktop(app, &file_str, false).is_ok() {
+            let file_str = entry_path.to_string_lossy().to_string();
+            if restore_to_desktop_with_dirs(&file_str, user_desktop, vault_dir).is_ok() {
                 restored_count += 1;
             }
         }
     }
     Ok(restored_count)
+}
+
+/// Restore EVERY file/folder currently sitting in the vault back to the user's Desktop.
+pub fn restore_all_vault_files(app: &AppHandle) -> Result<usize, String> {
+    let user_desktop = dirs::desktop_dir().ok_or_else(|| "无法获取用户桌面路径".to_string())?;
+    restore_all_vault_files_with_dirs(&user_desktop, &vault_root(app))
 }
 
 /// Move a file or folder to the Windows Recycle Bin (safe delete).
@@ -981,6 +1008,60 @@ mod tests {
         let locked_str = locked_dir.to_string_lossy().to_string();
         let unhidden = restore_to_desktop_with_dirs(&locked_str, &desktop, &vault).unwrap();
         assert_eq!(unhidden, locked_str);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_flat_vault_layout_and_conflict_slot_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "desktop_fences_flat_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let desktop = base.join("desktop");
+        let vault = base.join("vault");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+
+        // 1. Normal file is stashed flat at vault/report.txt
+        let file1 = desktop.join("report.txt");
+        fs::write(&file1, b"v1").unwrap();
+        let stashed1 =
+            stash_desktop_file_with_dirs(&file1.to_string_lossy(), &desktop, &vault).unwrap();
+        assert_eq!(PathBuf::from(&stashed1), vault.join("report.txt"));
+
+        // 2. Conflicting file with same name falls back to vault/slot-*/report.txt
+        let file2 = desktop.join("report.txt");
+        fs::write(&file2, b"v2").unwrap();
+        let stashed2 =
+            stash_desktop_file_with_dirs(&file2.to_string_lossy(), &desktop, &vault).unwrap();
+        let stashed2_path = PathBuf::from(&stashed2);
+        assert_ne!(stashed2_path, vault.join("report.txt"));
+        assert!(stashed2_path
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("slot-"));
+
+        // 3. Normal folder is stashed flat at vault/MyProject (preserving inner files)
+        let folder = desktop.join("MyProject");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("readme.md"), b"doc").unwrap();
+        let stashed_dir =
+            stash_desktop_file_with_dirs(&folder.to_string_lossy(), &desktop, &vault).unwrap();
+        assert_eq!(PathBuf::from(&stashed_dir), vault.join("MyProject"));
+
+        // 4. restore_all restores flat file, conflict file, and flat folder intact (without unpacking folder!)
+        let count = restore_all_vault_files_with_dirs(&desktop, &vault).unwrap();
+        assert_eq!(count, 3);
+        assert!(desktop.join("MyProject").join("readme.md").exists());
+        assert!(desktop.join("report.txt").exists());
+        assert!(desktop.join("report (1).txt").exists());
 
         let _ = fs::remove_dir_all(&base);
     }
