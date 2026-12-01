@@ -17,6 +17,11 @@
 2. `src-tauri/Cargo.toml` → `version`
 3. `src-tauri/tauri.conf.json` → `"version"`
 4. `src/SettingsApp.tsx` → 控制中心侧边栏显示版本号（`控制中心 vX.Y.Z`）
+5. `README.md` → 同步补充当前版本的新增特性与重要变更说明
+
+### Git 提交与发版标签规范（强制执行）
+- **Commit 提交信息**：统一使用**中文**（遵循 `feat:` / `fix:` / `docs:` / `ci:` 等前缀 + 中文描述）。
+- **发版 Tag**：必须使用**附注标签（`git tag -a vX.Y.Z`）**，填写详细的中文版本更新说明（供 GitHub Tags / Releases 及软件内更新器展示）。
 
 ---
 
