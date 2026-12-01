@@ -54,6 +54,7 @@ interface FenceCardProps {
   onUpdate: (updated: Fence) => void;
   onChangeIconSize: (fenceId: string, size: number) => void;
   onSelectItem: (fenceId: string, path: string | null) => void;
+  onActivateFence: (fenceId: string) => void;
   onRenameItem: (
     item: DesktopItem,
     newName: string,
@@ -66,7 +67,8 @@ interface FenceCardProps {
     e: React.MouseEvent,
     item: DesktopItem,
     fenceId: string,
-    tabId: string
+    tabId: string,
+    fromFolder?: boolean
   ) => void;
   onContextMenuItem: (
     x: number,
@@ -96,6 +98,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   onUpdate,
   onChangeIconSize,
   onSelectItem,
+  onActivateFence,
   onRenameItem,
   onOpenItem,
   onStartPointerDrag,
@@ -176,15 +179,16 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     loadBrowseFolder(currentBrowseFolder.path);
   }, [currentBrowseFolder, loadBrowseFolder]);
 
-  // Auto-refresh active subfolder on FS changes
+  // Auto-refresh active subfolder on FS changes or explicit drop refresh
   useEffect(() => {
     if (!currentBrowseFolder) return;
     const folderPath = currentBrowseFolder.path;
-    const unlistenPromise = listen("desktop-fs-changed", () => {
-      loadBrowseFolder(folderPath);
-    });
+    const onRefresh = () => loadBrowseFolder(folderPath);
+    const unlistenPromise = listen("desktop-fs-changed", onRefresh);
+    window.addEventListener("deskbox-refresh-browse", onRefresh);
     return () => {
       unlistenPromise.then((u) => u());
+      window.removeEventListener("deskbox-refresh-browse", onRefresh);
     };
   }, [currentBrowseFolder, loadBrowseFolder]);
 
@@ -616,6 +620,8 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const gridCellMin = Math.max(52, safeIconSize + 30);
   const itemFontSize = safeIconSize <= 26 ? 11 : safeIconSize >= 48 ? 13 : 12;
   const [r, g, b] = theme.rgb;
+  const activeDropFolderPath =
+    currentBrowseFolder?.path ?? activeTab?.mapped_path ?? undefined;
 
   return (
     <div
@@ -627,16 +633,12 @@ export const FenceCard: React.FC<FenceCardProps> = ({
           ? "fence-drag-over"
           : ""
       }`}
-      data-drop-fence-id={
-        activeTab && !activeTab.mapped_path && !isBrowsingSubfolder
-          ? fence.id
-          : undefined
-      }
+      data-fence-id={fence.id}
+      data-drop-fence-id={activeTab ? fence.id : undefined}
       data-drop-active-tab-id={
-        activeTab && !activeTab.mapped_path && !isBrowsingSubfolder
-          ? activeTab.id
-          : undefined
+        activeTab && !activeDropFolderPath ? activeTab.id : undefined
       }
+      data-drop-folder-path={activeDropFolderPath}
       style={
         {
           left: fence.x,
@@ -651,6 +653,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
           "--item-font-size": `${itemFontSize}px`,
         } as React.CSSProperties
       }
+      onMouseDown={() => onActivateFence(fence.id)}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -692,8 +695,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                   className={`fence-tab ${isActive ? "active" : ""} ${
                     hoverTargetTabId === tab.id ? "tab-drag-over" : ""
                   }`}
-                  data-drop-tab-id={!tab.mapped_path ? tab.id : undefined}
-                  data-drop-fence-id={!tab.mapped_path ? fence.id : undefined}
+                  data-drop-tab-id={tab.id}
+                  data-drop-fence-id={fence.id}
+                  data-drop-tab-folder-path={tab.mapped_path ?? undefined}
                   onClick={() => {
                     if (isActive && isBrowsingSubfolder) {
                       handleNavigateCrumb(-1);
@@ -939,16 +943,19 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                           x: e.clientX,
                           y: e.clientY,
                         };
-                        if (
-                          e.button !== 0 ||
-                          isRenaming ||
-                          !activeTab ||
-                          activeTab.mapped_path ||
-                          isBrowsingSubfolder
-                        ) {
+                        if (e.button !== 0 || isRenaming || !activeTab) {
                           return;
                         }
-                        onStartPointerDrag(e, item, fence.id, activeTab.id);
+                        const isFromFolder = Boolean(
+                          activeTab.mapped_path || isBrowsingSubfolder
+                        );
+                        onStartPointerDrag(
+                          e,
+                          item,
+                          fence.id,
+                          activeTab.id,
+                          isFromFolder
+                        );
                       }}
                       onClick={(e) => handleItemClick(e, item)}
                       onDoubleClick={(e) => handleItemDoubleClick(e, item)}
@@ -1056,16 +1063,19 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                           x: e.clientX,
                           y: e.clientY,
                         };
-                        if (
-                          e.button !== 0 ||
-                          isRenaming ||
-                          !activeTab ||
-                          activeTab.mapped_path ||
-                          isBrowsingSubfolder
-                        ) {
+                        if (e.button !== 0 || isRenaming || !activeTab) {
                           return;
                         }
-                        onStartPointerDrag(e, item, fence.id, activeTab.id);
+                        const isFromFolder = Boolean(
+                          activeTab.mapped_path || isBrowsingSubfolder
+                        );
+                        onStartPointerDrag(
+                          e,
+                          item,
+                          fence.id,
+                          activeTab.id,
+                          isFromFolder
+                        );
                       }}
                       onClick={(e) => handleItemClick(e, item)}
                       onDoubleClick={(e) => handleItemDoubleClick(e, item)}

@@ -19,6 +19,15 @@ pub struct DesktopItem {
     pub icon_base64: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FileMoveProgress {
+    pub name: String,
+    pub copied_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+    pub done: bool,
+}
+
 pub struct FsWatcherState {
     pub watcher: Mutex<Option<RecommendedWatcher>>,
     pub watched_dirs: Mutex<HashSet<PathBuf>>,
@@ -941,6 +950,561 @@ pub fn delete_to_recycle_bin(raw_path: &str) -> Result<(), String> {
     }
 }
 
+fn calc_total_size(path: &Path) -> u64 {
+    if path.is_file() {
+        return fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total = total.saturating_add(calc_total_size(&p));
+            } else {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+    }
+    total
+}
+
+fn emit_move_progress(
+    app: Option<&AppHandle>,
+    name: &str,
+    copied: u64,
+    total: u64,
+    done: bool,
+) {
+    if let Some(app_handle) = app {
+        let percent = if done {
+            100.0
+        } else if total > 0 {
+            ((copied as f64 / total as f64) * 100.0).min(99.5)
+        } else {
+            0.0
+        };
+        let _ = app_handle.emit(
+            "file-move-progress",
+            FileMoveProgress {
+                name: name.to_string(),
+                copied_bytes: copied,
+                total_bytes: total,
+                percent,
+                done,
+            },
+        );
+    }
+}
+
+fn copy_file_with_progress(
+    src: &Path,
+    dst: &Path,
+    copied: &mut u64,
+    total: u64,
+    item_name: &str,
+    app: Option<&AppHandle>,
+    last_emit: &mut Instant,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let mut reader = fs::File::open(src).map_err(|e| format!("打开源文件失败: {}", e))?;
+    let mut writer = fs::File::create(dst).map_err(|e| format!("创建目标文件失败: {}", e))?;
+    let mut buf = vec![0u8; 1024 * 1024]; // 1MB streaming buffer
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取源文件失败: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入目标文件失败: {}", e))?;
+        *copied = copied.saturating_add(n as u64);
+        if last_emit.elapsed() >= Duration::from_millis(60) {
+            *last_emit = Instant::now();
+            emit_move_progress(app, item_name, *copied, total, false);
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive_with_progress(
+    src: &Path,
+    dst: &Path,
+    copied: &mut u64,
+    total: u64,
+    item_name: &str,
+    app: Option<&AppHandle>,
+    last_emit: &mut Instant,
+) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("创建目标目录失败: {}", e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("读取源目录失败: {}", e))?;
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let target_path = dst.join(entry.file_name());
+        if entry_path.is_dir() {
+            copy_dir_recursive_with_progress(
+                &entry_path,
+                &target_path,
+                copied,
+                total,
+                item_name,
+                app,
+                last_emit,
+            )?;
+        } else {
+            copy_file_with_progress(
+                &entry_path,
+                &target_path,
+                copied,
+                total,
+                item_name,
+                app,
+                last_emit,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn unique_path_in_dir(dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+    let direct = dir.join(file_name);
+    if !direct.exists() {
+        return direct;
+    }
+    let candidate = Path::new(file_name);
+    let stem = candidate
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| file_name.to_string_lossy().to_string());
+    let ext = candidate
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+
+    for idx in 1..10000 {
+        let next = dir.join(format!("{} ({}){}", stem, idx, ext));
+        if !next.exists() {
+            return next;
+        }
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    dir.join(format!("{}-{}{}", stem, ts, ext))
+}
+
+#[cfg(test)]
+pub fn move_item_to_folder(raw_path: &str, target_dir: &str) -> Result<String, String> {
+    move_item_to_folder_inner(raw_path, target_dir, None)
+}
+
+pub fn move_item_to_folder_with_progress(
+    app: &AppHandle,
+    raw_path: &str,
+    target_dir: &str,
+) -> Result<String, String> {
+    move_item_to_folder_inner(raw_path, target_dir, Some(app))
+}
+
+fn move_item_to_folder_inner(
+    raw_path: &str,
+    target_dir: &str,
+    app: Option<&AppHandle>,
+) -> Result<String, String> {
+    let src = PathBuf::from(raw_path);
+    let dst_dir = PathBuf::from(target_dir);
+
+    if !src.exists() {
+        return Err(format!("源文件或文件夹不存在: {}", raw_path));
+    }
+    if !dst_dir.exists() || !dst_dir.is_dir() {
+        return Err(format!("目标文件夹不存在: {}", target_dir));
+    }
+
+    // Already directly inside target_dir -> no-op
+    if let Some(parent) = src.parent() {
+        if parent
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&dst_dir.to_string_lossy())
+        {
+            return Ok(src.to_string_lossy().to_string());
+        }
+    }
+
+    let is_dir = src.is_dir();
+
+    // Prevent moving a folder into itself or one of its subdirectories
+    if is_dir {
+        let src_canon = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+        let dst_canon = fs::canonicalize(&dst_dir).unwrap_or_else(|_| dst_dir.clone());
+        let src_lower = src_canon.to_string_lossy().to_lowercase();
+        let dst_lower = dst_canon.to_string_lossy().to_lowercase();
+        if dst_lower == src_lower
+            || dst_lower.starts_with(&format!("{}{}", src_lower, std::path::MAIN_SEPARATOR))
+        {
+            return Err("不能将文件夹移动到自身或其子目录中".to_string());
+        }
+    }
+
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| "无法获取源文件名称".to_string())?;
+    let display_name = file_name.to_string_lossy().to_string();
+    let dest_path = unique_path_in_dir(&dst_dir, file_name);
+
+    // Same-volume fast atomic rename; fallback to streaming cross-volume copy + remove with progress
+    if fs::rename(&src, &dest_path).is_err() {
+        let total_bytes = calc_total_size(&src);
+        let mut copied_bytes = 0u64;
+        let mut last_emit = Instant::now();
+        emit_move_progress(app, &display_name, 0, total_bytes, false);
+
+        let copy_res = if is_dir {
+            copy_dir_recursive_with_progress(
+                &src,
+                &dest_path,
+                &mut copied_bytes,
+                total_bytes,
+                &display_name,
+                app,
+                &mut last_emit,
+            )
+        } else {
+            copy_file_with_progress(
+                &src,
+                &dest_path,
+                &mut copied_bytes,
+                total_bytes,
+                &display_name,
+                app,
+                &mut last_emit,
+            )
+        };
+
+        if let Err(err) = copy_res {
+            emit_move_progress(app, &display_name, copied_bytes, total_bytes, true);
+            return Err(err);
+        }
+
+        let remove_res = if is_dir {
+            fs::remove_dir_all(&src).map_err(|e| format!("清理原文件夹失败: {}", e))
+        } else {
+            fs::remove_file(&src).map_err(|e| format!("清理原文件失败: {}", e))
+        };
+
+        emit_move_progress(app, &display_name, total_bytes, total_bytes, true);
+        remove_res?;
+    }
+
+    let _ = set_path_hidden_attr(&dest_path, false);
+    notify_shell_path_change(&src, is_dir, false);
+    notify_shell_path_change(&dest_path, is_dir, true);
+
+    Ok(dest_path.to_string_lossy().to_string())
+}
+
+pub fn move_item_to_desktop(
+    app: &AppHandle,
+    raw_path: &str,
+    at_cursor: bool,
+) -> Result<String, String> {
+    #[cfg(windows)]
+    let drop_pt = if at_cursor {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    #[cfg(not(windows))]
+    let _ = at_cursor;
+
+    let user_desktop = dirs::desktop_dir().ok_or_else(|| "无法获取用户桌面路径".to_string())?;
+    let moved = move_item_to_folder_inner(raw_path, &user_desktop.to_string_lossy(), Some(app))?;
+
+    #[cfg(windows)]
+    if let Some((x, y)) = drop_pt {
+        position_desktop_icon_at_point(PathBuf::from(&moved), (x - 32).max(0), (y - 32).max(0));
+    }
+
+    Ok(moved)
+}
+
+pub fn move_item_to_vault(app: &AppHandle, raw_path: &str) -> Result<String, String> {
+    let vault = vault_root(app);
+    move_item_to_folder_inner(raw_path, &vault.to_string_lossy(), Some(app))
+}
+
+#[cfg(windows)]
+pub fn copy_paths_to_clipboard(paths: &[String], cut: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HANDLE, POINT};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
+    use windows::Win32::UI::Shell::DROPFILES;
+
+    const CF_HDROP: u32 = 15;
+    const DROPEFFECT_COPY: u32 = 1;
+    const DROPEFFECT_MOVE: u32 = 2;
+
+    let valid_paths: Vec<&String> = paths
+        .iter()
+        .filter(|p| Path::new(p.as_str()).exists())
+        .collect();
+    if valid_paths.is_empty() {
+        return Err("没有可复制的有效文件".to_string());
+    }
+
+    let mut wide_list: Vec<u16> = Vec::new();
+    for p in &valid_paths {
+        wide_list.extend(p.encode_utf16());
+        wide_list.push(0);
+    }
+    wide_list.push(0); // double-null terminator
+
+    let drop_size = size_of::<DROPFILES>() + wide_list.len() * size_of::<u16>();
+
+    unsafe {
+        OpenClipboard(None).map_err(|e| format!("打开系统剪贴板失败: {}", e))?;
+        let res = (|| -> Result<(), String> {
+            EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {}", e))?;
+
+            let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, drop_size)
+                .map_err(|e| format!("分配剪贴板内存失败: {}", e))?;
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                return Err("锁定剪贴板内存失败".to_string());
+            }
+
+            let df = ptr as *mut DROPFILES;
+            (*df).pFiles = size_of::<DROPFILES>() as u32;
+            (*df).pt = POINT { x: 0, y: 0 };
+            (*df).fNC = false.into();
+            (*df).fWide = true.into();
+
+            let data_ptr = (ptr as *mut u8).add(size_of::<DROPFILES>()) as *mut u16;
+            std::ptr::copy_nonoverlapping(wide_list.as_ptr(), data_ptr, wide_list.len());
+            let _ = GlobalUnlock(hmem);
+
+            SetClipboardData(CF_HDROP, HANDLE(hmem.0))
+                .map_err(|e| format!("写入剪贴板文件列表失败: {}", e))?;
+
+            // Set Preferred DropEffect so Explorer / DeskBox knows Copy vs Cut
+            let fmt_name: Vec<u16> = "Preferred DropEffect"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let fmt = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr()));
+            if fmt != 0 {
+                if let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size_of::<u32>()) {
+                    let eptr = GlobalLock(heff) as *mut u32;
+                    if !eptr.is_null() {
+                        *eptr = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+                        let _ = GlobalUnlock(heff);
+                        let _ = SetClipboardData(fmt, HANDLE(heff.0 as *mut c_void));
+                    }
+                }
+            }
+
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn copy_paths_to_clipboard(_paths: &[String], _cut: bool) -> Result<(), String> {
+    Err("当前平台暂不支持文件剪贴板复制".to_string())
+}
+
+#[cfg(windows)]
+fn read_clipboard_drop_files() -> Result<(Vec<String>, bool), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    const CF_HDROP: u32 = 15;
+    const DROPEFFECT_MOVE: u32 = 2;
+
+    unsafe {
+        OpenClipboard(None).map_err(|e| format!("打开系统剪贴板失败: {}", e))?;
+        let res = (|| -> Result<(Vec<String>, bool), String> {
+            let Ok(hdata) = GetClipboardData(CF_HDROP) else {
+                return Ok((Vec::new(), false));
+            };
+            let hdrop = HDROP(hdata.0);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            let mut files = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if copied > 0 {
+                    files.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                }
+            }
+
+            // Check Preferred DropEffect for Cut (move) vs Copy
+            let mut is_cut = false;
+            let fmt_name: Vec<u16> = "Preferred DropEffect"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let fmt = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr()));
+            if fmt != 0 {
+                if let Ok(heff) = GetClipboardData(fmt) {
+                    let ptr = GlobalLock(HGLOBAL(heff.0)) as *const u32;
+                    if !ptr.is_null() {
+                        is_cut = (*ptr & DROPEFFECT_MOVE) != 0;
+                        let _ = GlobalUnlock(HGLOBAL(heff.0));
+                    }
+                }
+            }
+
+            if is_cut && !files.is_empty() {
+                let _ = EmptyClipboard();
+            }
+
+            Ok((files, is_cut))
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+#[cfg(not(windows))]
+fn read_clipboard_drop_files() -> Result<(Vec<String>, bool), String> {
+    Ok((Vec::new(), false))
+}
+
+fn copy_item_to_folder_inner(
+    raw_path: &str,
+    target_dir: &str,
+    app: Option<&AppHandle>,
+) -> Result<String, String> {
+    let src = PathBuf::from(raw_path);
+    let dst_dir = PathBuf::from(target_dir);
+    if !src.exists() {
+        return Err(format!("源文件不存在: {}", raw_path));
+    }
+    if !dst_dir.exists() || !dst_dir.is_dir() {
+        return Err(format!("目标文件夹不存在: {}", target_dir));
+    }
+
+    let is_dir = src.is_dir();
+    if is_dir {
+        let src_canon = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+        let dst_canon = fs::canonicalize(&dst_dir).unwrap_or_else(|_| dst_dir.clone());
+        let src_lower = src_canon.to_string_lossy().to_lowercase();
+        let dst_lower = dst_canon.to_string_lossy().to_lowercase();
+        if dst_lower == src_lower
+            || dst_lower.starts_with(&format!("{}{}", src_lower, std::path::MAIN_SEPARATOR))
+        {
+            return Err("不能将文件夹复制到自身或其子目录中".to_string());
+        }
+    }
+
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| "无法获取源文件名称".to_string())?;
+    let display_name = file_name.to_string_lossy().to_string();
+    let dest_path = unique_path_in_dir(&dst_dir, file_name);
+
+    let total_bytes = calc_total_size(&src);
+    let mut copied_bytes = 0u64;
+    let mut last_emit = Instant::now();
+    // Only show progress toast for copies >= 4MB or directories
+    let show_toast = is_dir || total_bytes >= 4 * 1024 * 1024;
+    let progress_app = if show_toast { app } else { None };
+    if show_toast {
+        emit_move_progress(progress_app, &display_name, 0, total_bytes, false);
+    }
+
+    let copy_res = if is_dir {
+        copy_dir_recursive_with_progress(
+            &src,
+            &dest_path,
+            &mut copied_bytes,
+            total_bytes,
+            &display_name,
+            progress_app,
+            &mut last_emit,
+        )
+    } else {
+        copy_file_with_progress(
+            &src,
+            &dest_path,
+            &mut copied_bytes,
+            total_bytes,
+            &display_name,
+            progress_app,
+            &mut last_emit,
+        )
+    };
+
+    if show_toast {
+        emit_move_progress(progress_app, &display_name, total_bytes, total_bytes, true);
+    }
+    copy_res?;
+
+    let _ = set_path_hidden_attr(&dest_path, false);
+    notify_shell_path_change(&dest_path, is_dir, true);
+    Ok(dest_path.to_string_lossy().to_string())
+}
+
+pub fn paste_files_from_clipboard(
+    app: &AppHandle,
+    target_dir: Option<&str>,
+) -> Result<(Vec<String>, bool, Vec<String>), String> {
+    let (sources, is_cut) = read_clipboard_drop_files()?;
+    if sources.is_empty() {
+        return Ok((Vec::new(), false, Vec::new()));
+    }
+
+    let dest_folder = match target_dir {
+        Some(dir) if !dir.trim().is_empty() => dir.to_string(),
+        _ => vault_root(app).to_string_lossy().to_string(),
+    };
+
+    let mut pasted_paths = Vec::new();
+    let mut moved_sources = Vec::new();
+    for src in sources {
+        if is_cut {
+            if let Ok(dest) = move_item_to_folder_inner(&src, &dest_folder, Some(app)) {
+                pasted_paths.push(dest);
+                moved_sources.push(src);
+            }
+        } else if let Ok(dest) = copy_item_to_folder_inner(&src, &dest_folder, Some(app)) {
+            pasted_paths.push(dest);
+        }
+    }
+
+    Ok((pasted_paths, is_cut, moved_sources))
+}
+
 pub fn rename_item(raw_path: &str, new_name: &str) -> Result<String, String> {
     let old_path = PathBuf::from(raw_path);
     if !old_path.exists() {
@@ -1159,6 +1723,46 @@ mod tests {
         let another = base.join("other.txt");
         fs::write(&another, b"def").unwrap();
         assert!(rename_item(&renamed, "other.txt").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_move_item_to_folder_and_guards() {
+        let base = std::env::temp_dir().join(format!(
+            "desktop_fences_move_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("mapped");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // 1. Move file cleanly
+        let f1 = src_dir.join("photo.jpg");
+        fs::write(&f1, b"img1").unwrap();
+        let moved1 =
+            move_item_to_folder(&f1.to_string_lossy(), &dst_dir.to_string_lossy()).unwrap();
+        assert_eq!(PathBuf::from(&moved1), dst_dir.join("photo.jpg"));
+        assert!(!f1.exists());
+        assert!(dst_dir.join("photo.jpg").exists());
+
+        // 2. Duplicate file name auto-numbered instead of overwriting
+        let f2 = src_dir.join("photo.jpg");
+        fs::write(&f2, b"img2").unwrap();
+        let moved2 =
+            move_item_to_folder(&f2.to_string_lossy(), &dst_dir.to_string_lossy()).unwrap();
+        assert_eq!(PathBuf::from(&moved2), dst_dir.join("photo (1).jpg"));
+        assert_eq!(fs::read(dst_dir.join("photo.jpg")).unwrap(), b"img1");
+        assert_eq!(fs::read(dst_dir.join("photo (1).jpg")).unwrap(), b"img2");
+
+        // 3. Guard against moving a folder into itself or its child
+        let nested = dst_dir.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        assert!(move_item_to_folder(&dst_dir.to_string_lossy(), &nested.to_string_lossy()).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -83,3 +83,11 @@ export interface UpdateProgress {
   total: number;
   percent: number;
 }
+
+export interface FileMoveProgress {
+  name: string;
+  copied_bytes: number;
+  total_bytes: number;
+  percent: number;
+  done: boolean;
+}

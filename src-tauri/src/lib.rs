@@ -69,6 +69,57 @@ fn delete_file_to_recycle_bin(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn move_item_to_folder(
+    app: AppHandle,
+    path: String,
+    target_dir: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fs_ops::move_item_to_folder_with_progress(&app, &path, &target_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn move_item_to_desktop(
+    app: AppHandle,
+    path: String,
+    at_cursor: Option<bool>,
+) -> Result<String, String> {
+    let at_cursor = at_cursor.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        fs_ops::move_item_to_desktop(&app, &path, at_cursor)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn move_item_to_vault(app: AppHandle, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::move_item_to_vault(&app, &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn copy_paths_to_clipboard(paths: Vec<String>, cut: Option<bool>) -> Result<(), String> {
+    fs_ops::copy_paths_to_clipboard(&paths, cut.unwrap_or(false))
+}
+
+#[tauri::command]
+async fn paste_files_from_clipboard(
+    app: AppHandle,
+    target_dir: Option<String>,
+) -> Result<(Vec<String>, bool, Vec<String>), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fs_ops::paste_files_from_clipboard(&app, target_dir.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn rename_item(path: String, new_name: String) -> Result<String, String> {
     fs_ops::rename_item(&path, &new_name)
 }
@@ -325,6 +376,11 @@ pub fn run() {
             restore_to_desktop,
             restore_all_vault_files,
             delete_file_to_recycle_bin,
+            move_item_to_folder,
+            move_item_to_desktop,
+            move_item_to_vault,
+            copy_paths_to_clipboard,
+            paste_files_from_clipboard,
             rename_item,
             reveal_in_explorer,
             path_exists,

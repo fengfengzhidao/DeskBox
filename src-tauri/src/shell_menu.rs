@@ -5,7 +5,7 @@ mod win32_menu {
     use windows::core::{Interface, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+    use windows::Win32::System::Ole::{OleFlushClipboard, OleInitialize, OleUninitialize};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SHBindToParent,
@@ -224,6 +224,8 @@ mod win32_menu {
                     Ok(action)
                 })();
 
+                // Flush OLE clipboard data (e.g. Copy / Cut from context menu) so it persists after STA thread exits
+                let _ = OleFlushClipboard();
                 OleUninitialize();
                 result
             }
