@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpDown,
   ChevronDown,
@@ -22,6 +22,7 @@ interface FenceCardProps {
   fence: Fence;
   otherFences: Fence[];
   opacity: number;
+  iconSize: number;
   isExternalDragOver: boolean;
   draggingItemPath: string | null;
   hoverTargetItemPath: string | null;
@@ -29,6 +30,7 @@ interface FenceCardProps {
   hoverTargetFenceId: string | null;
   itemsByTab: Record<string, DesktopItem[]>;
   onUpdate: (updated: Fence) => void;
+  onChangeIconSize: (size: number) => void;
   onOpenItem: (path: string) => void;
   onStartPointerDrag: (
     e: React.MouseEvent,
@@ -50,6 +52,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   fence,
   otherFences,
   opacity,
+  iconSize,
   isExternalDragOver,
   draggingItemPath,
   hoverTargetItemPath,
@@ -57,6 +60,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   hoverTargetFenceId,
   itemsByTab,
   onUpdate,
+  onChangeIconSize,
   onOpenItem,
   onStartPointerDrag,
   onContextMenuItem,
@@ -67,6 +71,41 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [sortAsc, setSortAsc] = useState(true);
+  const [sizeToast, setSizeToast] = useState<number | null>(null);
+
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const iconSizeRef = useRef(iconSize);
+  iconSizeRef.current = iconSize;
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const delta = e.deltaY < 0 ? 2 : -2;
+      const next = Math.max(20, Math.min(64, iconSizeRef.current + delta));
+      if (next !== iconSizeRef.current) {
+        onChangeIconSize(next);
+      }
+      setSizeToast(next);
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(() => {
+        setSizeToast(null);
+      }, 1200);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, [onChangeIconSize]);
 
   const dragOffset = useRef<{ dx: number; dy: number } | null>(null);
   const resizeStart = useRef<{
@@ -260,9 +299,13 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const cardWidth = fence.width;
   const cardHeight = fence.collapsed ? 40 : fence.height;
   const safeOpacity = Math.max(0.05, Math.min(1, opacity));
+  const safeIconSize = Math.max(20, Math.min(64, Math.round(iconSize || 36)));
+  const gridCellMin = Math.max(52, safeIconSize + 30);
+  const itemFontSize = safeIconSize <= 26 ? 11 : safeIconSize >= 48 ? 13 : 12;
 
   return (
     <div
+      ref={cardRef}
       className={`fence-card ${
         isExternalDragOver || hoverTargetFenceId === fence.id
           ? "fence-drag-over"
@@ -272,13 +315,18 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       data-drop-active-tab-id={
         activeTab && !activeTab.mapped_path ? activeTab.id : undefined
       }
-      style={{
-        left: fence.x,
-        top: fence.y,
-        width: cardWidth,
-        height: cardHeight,
-        backgroundColor: `rgba(10, 14, 22, ${safeOpacity})`,
-      }}
+      style={
+        {
+          left: fence.x,
+          top: fence.y,
+          width: cardWidth,
+          height: cardHeight,
+          backgroundColor: `rgba(10, 14, 22, ${safeOpacity})`,
+          "--icon-size": `${safeIconSize}px`,
+          "--grid-cell-min": `${gridCellMin}px`,
+          "--item-font-size": `${itemFontSize}px`,
+        } as React.CSSProperties
+      }
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -475,9 +523,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                             draggable={false}
                           />
                         ) : item.is_dir ? (
-                          <FolderIcon size={36} color="#fbbf24" />
+                          <FolderIcon size={Math.round(safeIconSize * 0.9)} color="#fbbf24" />
                         ) : (
-                          <FileIcon size={36} color="#94a3b8" />
+                          <FileIcon size={Math.round(safeIconSize * 0.9)} color="#94a3b8" />
                         )}
                       </div>
                       <div className="item-name">{item.name}</div>
@@ -544,7 +592,11 @@ export const FenceCard: React.FC<FenceCardProps> = ({
 
           {/* Subtle Bottom Footer Bar */}
           <div className="fence-footer">
-            <div className="fence-footer-left" />
+            <div className="fence-footer-left">
+              {sizeToast !== null && (
+                <span className="icon-size-toast">图标 {sizeToast}px</span>
+              )}
+            </div>
             <div className="fence-footer-right">
               {activeTab && !activeTab.mapped_path && (
                 <button

@@ -4,14 +4,23 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
+  Download,
+  ExternalLink,
   FolderPlus,
   LayoutGrid,
   Plus,
+  RefreshCw,
   Settings,
   Trash2,
 } from "lucide-react";
 import appIcon from "./assets/app-icon.png";
-import { AppConfig, Fence, FenceTab } from "./types";
+import {
+  AppConfig,
+  Fence,
+  FenceTab,
+  UpdateInfo,
+  UpdateProgress,
+} from "./types";
 import { computeNewFencePosition } from "./utils/snap";
 
 type NavKey = "fences" | "settings";
@@ -38,10 +47,52 @@ export const SettingsApp: React.FC = () => {
   const [newFenceTitle, setNewFenceTitle] = useState("");
   const [showClearConfirm, setShowClearConfirm] = useState(false);
 
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(
+    null
+  );
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
   const persistConfig = useCallback((next: AppConfig) => {
     setConfig(next);
     invoke("save_app_config", { config: next }).catch(console.error);
   }, []);
+
+  const handleCheckUpdate = useCallback(async (silent = false) => {
+    setCheckingUpdate(true);
+    if (!silent) {
+      setUpdateError(null);
+    }
+    try {
+      const info = await invoke<UpdateInfo>("check_for_updates");
+      setUpdateInfo(info);
+      setUpdateError(null);
+    } catch (err) {
+      if (!silent) {
+        setUpdateError(String(err));
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  const handleDownloadAndInstall = useCallback(async () => {
+    if (!updateInfo?.download_url || !updateInfo.asset_name) return;
+    setDownloadingUpdate(true);
+    setUpdateError(null);
+    setUpdateProgress({ downloaded: 0, total: updateInfo.asset_size ?? 0, percent: 0 });
+    try {
+      await invoke("download_and_install_update", {
+        downloadUrl: updateInfo.download_url,
+        assetName: updateInfo.asset_name,
+      });
+    } catch (err) {
+      setUpdateError(String(err));
+      setDownloadingUpdate(false);
+    }
+  }, [updateInfo]);
 
   useEffect(() => {
     document.body.classList.add("settings-mode");
@@ -53,11 +104,22 @@ export const SettingsApp: React.FC = () => {
       setConfig(event.payload);
     });
 
+    const unlistenProgress = listen<UpdateProgress>(
+      "update-download-progress",
+      (event) => {
+        setUpdateProgress(event.payload);
+      }
+    );
+
+    // Silent update check on open
+    handleCheckUpdate(true);
+
     return () => {
       document.body.classList.remove("settings-mode");
       unlistenPromise.then((u) => u());
+      unlistenProgress.then((u) => u());
     };
-  }, []);
+  }, [handleCheckUpdate]);
 
   if (!config) {
     return <div className="settings-loading">正在加载配置...</div>;
@@ -272,7 +334,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.0.1</div>
+            <div className="brand-sub">控制中心 v1.1.0</div>
           </div>
         </div>
 
@@ -287,7 +349,11 @@ export const SettingsApp: React.FC = () => {
             className={`nav-item ${activeNav === "settings" ? "active" : ""}`}
             onClick={() => setActiveNav("settings")}
           >
-            <Settings size={16} /> 桌面与隐私设置
+            <Settings size={16} />
+            <span>桌面与隐私设置</span>
+            {updateInfo?.has_update && (
+              <span className="nav-update-dot" title="发现新版本" />
+            )}
           </button>
         </nav>
 
@@ -443,6 +509,33 @@ export const SettingsApp: React.FC = () => {
             <div className="setting-group-card">
               <div className="setting-row">
                 <div className="setting-info">
+                  <div className="setting-title">分区图标大小</div>
+                  <div className="setting-desc">
+                    调节分区内图标的显示尺寸（也可在任意分区内按住 Ctrl + 鼠标滚轮直接缩放）
+                  </div>
+                </div>
+                <div className="opacity-control">
+                  <input
+                    type="range"
+                    min={20}
+                    max={64}
+                    step={2}
+                    value={config.icon_size ?? 36}
+                    onChange={(e) =>
+                      persistConfig({
+                        ...config,
+                        icon_size: Number(e.target.value),
+                      })
+                    }
+                  />
+                  <span className="opacity-value">
+                    {config.icon_size ?? 36}px
+                  </span>
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
                   <div className="setting-title">分区背景透明度</div>
                   <div className="setting-desc">
                     实时调节所有桌面分区的磨砂背景不透明度
@@ -510,6 +603,101 @@ export const SettingsApp: React.FC = () => {
                   }
                 />
               </div>
+            </div>
+
+            <div className="setting-group-label">软件更新</div>
+            <div className="setting-group-card">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">
+                    当前版本 v{updateInfo?.current_version ?? "1.1.0"}
+                    {updateInfo?.has_update && (
+                      <span className="update-new-badge">
+                        新版本 v{updateInfo.latest_version}
+                      </span>
+                    )}
+                  </div>
+                  <div className="setting-desc">
+                    {checkingUpdate
+                      ? "正在从 GitHub Releases 检查最新版本..."
+                      : updateError
+                      ? updateError
+                      : updateInfo?.has_update
+                      ? `发现新版本 ${updateInfo.release_name}，支持软件内一键下载并安装更新`
+                      : updateInfo
+                      ? `已是最新版本（v${updateInfo.latest_version}）`
+                      : "点击右侧按钮检查 GitHub Releases 最新版本"}
+                  </div>
+                </div>
+                <div className="update-actions">
+                  <button
+                    className="secondary-btn"
+                    disabled={checkingUpdate || downloadingUpdate}
+                    onClick={() => handleCheckUpdate(false)}
+                  >
+                    <RefreshCw
+                      size={14}
+                      className={checkingUpdate ? "spin" : ""}
+                    />
+                    {checkingUpdate ? "检查中..." : "检查更新"}
+                  </button>
+                  {updateInfo?.has_update && updateInfo.download_url && (
+                    <button
+                      className="primary-btn"
+                      disabled={downloadingUpdate}
+                      onClick={handleDownloadAndInstall}
+                    >
+                      <Download size={14} />
+                      {downloadingUpdate ? "下载中..." : "立即更新"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {downloadingUpdate && updateProgress && (
+                <div className="update-progress-wrap">
+                  <div className="update-progress-bar">
+                    <div
+                      className="update-progress-fill"
+                      style={{
+                        width: `${Math.max(2, Math.min(100, updateProgress.percent))}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="update-progress-text">
+                    <span>
+                      正在下载 {updateInfo?.asset_name ?? "安装包"}...
+                    </span>
+                    <span>
+                      {Math.round(updateProgress.percent)}%
+                      {updateProgress.total > 0
+                        ? ` (${(updateProgress.downloaded / 1048576).toFixed(1)} / ${(updateProgress.total / 1048576).toFixed(1)} MB)`
+                        : ""}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {updateInfo?.has_update && (
+                <div className="update-notes-box">
+                  <div className="update-notes-header">
+                    <span>更新说明</span>
+                    <button
+                      className="link-btn"
+                      onClick={() =>
+                        invoke("open_item", { path: updateInfo.release_url }).catch(
+                          console.error
+                        )
+                      }
+                    >
+                      <ExternalLink size={12} /> 前往 GitHub 查看
+                    </button>
+                  </div>
+                  <pre className="update-notes-content">
+                    {updateInfo.release_notes || "暂无详细更新说明。"}
+                  </pre>
+                </div>
+              )}
             </div>
 
             <div className="setting-group-label">数据管理</div>

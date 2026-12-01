@@ -51,6 +51,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_icon_size() -> u32 {
+    36
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub schema_version: u32,
@@ -68,6 +72,8 @@ pub struct AppConfig {
     pub show_shortcut_arrow: bool,
     #[serde(default = "default_true")]
     pub double_click_hide_desktop: bool,
+    #[serde(default = "default_icon_size")]
+    pub icon_size: u32,
 }
 
 impl Default for AppConfig {
@@ -84,6 +90,7 @@ impl Default for AppConfig {
             auto_start: false,
             show_shortcut_arrow: true,
             double_click_hide_desktop: true,
+            icon_size: default_icon_size(),
         }
     }
 }

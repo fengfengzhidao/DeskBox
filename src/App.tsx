@@ -77,6 +77,26 @@ export const App: React.FC = () => {
     invoke("save_app_config", { config: next }).catch(console.error);
   }, []);
 
+  const iconSizeSaveTimer = useRef<number | null>(null);
+  const handleChangeIconSize = useCallback((size: number) => {
+    const latest = configRef.current;
+    if (!latest) return;
+    const clamped = Math.max(20, Math.min(64, Math.round(size)));
+    const next: AppConfig = { ...latest, icon_size: clamped };
+    setConfig(next);
+    configRef.current = next;
+    if (iconSizeSaveTimer.current !== null) {
+      window.clearTimeout(iconSizeSaveTimer.current);
+    }
+    iconSizeSaveTimer.current = window.setTimeout(() => {
+      if (configRef.current) {
+        invoke("save_app_config", { config: configRef.current }).catch(
+          console.error
+        );
+      }
+    }, 180);
+  }, []);
+
   const hydrateExternalItems = useCallback(
     async (cfg: AppConfig, currentDesktopItems: DesktopItem[]) => {
       const desktopPathSet = new Set(
@@ -819,6 +839,7 @@ export const App: React.FC = () => {
               fence={fence}
               otherFences={visibleFences.filter((f) => f.id !== fence.id)}
               opacity={config.fence_opacity ?? 0.72}
+              iconSize={config.icon_size ?? 36}
               isExternalDragOver={externalHoverFenceId === fence.id}
               draggingItemPath={pointerDrag?.item.path ?? null}
               hoverTargetItemPath={pointerDrag?.hoverItemPath ?? null}
@@ -826,6 +847,7 @@ export const App: React.FC = () => {
               hoverTargetFenceId={pointerDrag?.hoverFenceId ?? null}
               itemsByTab={itemsByTab}
               onUpdate={handleUpdateFence}
+              onChangeIconSize={handleChangeIconSize}
               onOpenItem={handleOpenItem}
               onStartPointerDrag={handleStartPointerDrag}
               onContextMenuItem={(_x, _y, item, fenceId, tab) => {

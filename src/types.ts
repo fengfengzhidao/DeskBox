@@ -50,6 +50,7 @@ export interface AppConfig {
   auto_start?: boolean;
   show_shortcut_arrow?: boolean;
   double_click_hide_desktop?: boolean;
+  icon_size?: number;
 }
 
 export interface HitRect {
@@ -57,4 +58,22 @@ export interface HitRect {
   y: number;
   width: number;
   height: number;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  download_url: string | null;
+  asset_name: string | null;
+  asset_size: number | null;
+}
+
+export interface UpdateProgress {
+  downloaded: number;
+  total: number;
+  percent: number;
 }

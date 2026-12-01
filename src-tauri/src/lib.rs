@@ -2,10 +2,12 @@ mod desktop_layer;
 mod fs_ops;
 mod rules;
 mod shell_menu;
+mod updater;
 
 use desktop_layer::{HitRect, HitTestState, OverlayBounds};
 use fs_ops::{DesktopItem, FsWatcherState};
 use rules::AppConfig;
+use updater::UpdateInfo;
 use std::path::PathBuf;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -169,6 +171,26 @@ fn get_overlay_bounds(app: AppHandle) -> OverlayBounds {
     desktop_layer::get_overlay_bounds(&app)
 }
 
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(updater::check_for_updates)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_install_update(&app, &download_url, &asset_name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -298,6 +320,8 @@ pub fn run() {
             set_click_through_enabled,
             toggle_native_icons,
             get_overlay_bounds,
+            check_for_updates,
+            download_and_install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
