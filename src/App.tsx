@@ -3,12 +3,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  ClipboardPaste,
   ExternalLink,
   File as FileIcon,
+  FilePlus,
   Folder as FolderIcon,
   FolderOpen,
+  FolderPlus,
   LogOut,
   Plus,
+  RefreshCw,
   Settings,
   Trash2,
 } from "lucide-react";
@@ -38,6 +42,14 @@ interface FenceMenuState {
   fenceId: string;
 }
 
+interface BodyMenuState {
+  x: number;
+  y: number;
+  fenceId: string;
+  tab: FenceTab;
+  folderPath: string | null;
+}
+
 interface PointerDragState {
   item: DesktopItem;
   sourceFenceId: string;
@@ -48,6 +60,7 @@ interface PointerDragState {
   hoverTabId: string | null;
   hoverFenceId: string | null;
   hoverFolderPath: string | null;
+  hoverDirName: string | null;
   isOutsideAllFences: boolean;
 }
 
@@ -63,11 +76,13 @@ export const App: React.FC = () => {
   );
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [fenceMenu, setFenceMenu] = useState<FenceMenuState | null>(null);
+  const [bodyMenu, setBodyMenu] = useState<BodyMenuState | null>(null);
   const [pointerDrag, setPointerDrag] = useState<PointerDragState | null>(null);
   const [selectedItem, setSelectedItem] = useState<{
     fenceId: string;
     path: string;
   } | null>(null);
+  const [pendingRenamePath, setPendingRenamePath] = useState<string | null>(null);
   const [activeFenceId, setActiveFenceId] = useState<string | null>(null);
   const [moveProgress, setMoveProgress] = useState<FileMoveProgress | null>(null);
   const moveProgressTimerRef = useRef<number | null>(null);
@@ -377,13 +392,14 @@ export const App: React.FC = () => {
   // Close context menus on global click / escape & keep mouse events active while dragging or menu open
   useEffect(() => {
     invoke("set_modal_open", {
-      open: Boolean(contextMenu || fenceMenu || pointerDrag),
+      open: Boolean(contextMenu || fenceMenu || bodyMenu || pointerDrag),
     }).catch(console.error);
-    if (!contextMenu && !fenceMenu) return;
+    if (!contextMenu && !fenceMenu && !bodyMenu) return;
 
     const close = () => {
       setContextMenu(null);
       setFenceMenu(null);
+      setBodyMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
@@ -394,7 +410,7 @@ export const App: React.FC = () => {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKey);
     };
-  }, [contextMenu, fenceMenu, pointerDrag]);
+  }, [contextMenu, fenceMenu, bodyMenu, pointerDrag]);
 
   // Listen to native OS file drag-and-drop onto desktop fences
   useEffect(() => {
@@ -440,11 +456,27 @@ export const App: React.FC = () => {
             target.tabs[0];
           if (!activeTab) return;
 
+          const dpr = window.devicePixelRatio || 1;
+          const dropEls = document.elementsFromPoint(
+            payload.position.x / dpr,
+            payload.position.y / dpr
+          );
+          let hoveredItemDirPath: string | null = null;
+          for (const el of dropEls) {
+            if (el instanceof HTMLElement && el.dataset.dropItemDirPath) {
+              hoveredItemDirPath = el.dataset.dropItemDirPath;
+              break;
+            }
+          }
+
           const cardEl = document.querySelector<HTMLElement>(
             `[data-fence-id="${target.id}"]`
           );
           const targetFolderPath =
-            cardEl?.dataset.dropFolderPath || activeTab.mapped_path || null;
+            hoveredItemDirPath ||
+            cardEl?.dataset.dropFolderPath ||
+            activeTab.mapped_path ||
+            null;
 
           isDroppingRef.current = true;
           try {
@@ -772,6 +804,150 @@ export const App: React.FC = () => {
     [persistConfig, refreshAllFiles]
   );
 
+  const handleCreateNewInBody = useCallback(
+    async (isDir: boolean, baseName: string) => {
+      if (!bodyMenu) return;
+      const { fenceId, tab, folderPath } = bodyMenu;
+      setBodyMenu(null);
+      isDroppingRef.current = true;
+      try {
+        const createdPath = await invoke<string>("create_new_entry", {
+          targetDir: folderPath,
+          isDir,
+          baseName,
+        });
+
+        if (!folderPath) {
+          try {
+            const loaded = await invoke<DesktopItem[]>("get_items_by_paths", {
+              paths: [createdPath],
+            });
+            if (loaded.length > 0) {
+              setExtraItems((prev) => ({ ...prev, [createdPath]: loaded[0] }));
+            }
+          } catch (err) {
+            console.error("Failed to load newly created item metadata:", err);
+          }
+
+          const latestCfg = configRef.current;
+          if (latestCfg) {
+            const nextFences = latestCfg.fences.map((f) =>
+              f.id !== fenceId
+                ? f
+                : {
+                    ...f,
+                    tabs: f.tabs.map((t) =>
+                      t.id !== tab.id || t.mapped_path
+                        ? t
+                        : {
+                            ...t,
+                            item_paths: [...t.item_paths, createdPath],
+                          }
+                    ),
+                  }
+            );
+            const updatedCfg = { ...latestCfg, fences: nextFences };
+            persistConfig(updatedCfg);
+            await refreshAllFiles(updatedCfg);
+          }
+        } else if (configRef.current) {
+          await refreshAllFiles(configRef.current);
+        }
+
+        window.dispatchEvent(new Event("deskbox-refresh-browse"));
+        setSelectedItem({ fenceId, path: createdPath });
+        setPendingRenamePath(createdPath);
+      } catch (err) {
+        console.error("Failed to create new entry:", err);
+      } finally {
+        setTimeout(() => {
+          isDroppingRef.current = false;
+        }, 500);
+      }
+    },
+    [bodyMenu, persistConfig, refreshAllFiles]
+  );
+
+  const handlePasteInBody = useCallback(async () => {
+    if (!bodyMenu) return;
+    const { fenceId, tab, folderPath } = bodyMenu;
+    setBodyMenu(null);
+    isDroppingRef.current = true;
+    try {
+      const [pastedPaths, isCut, movedSources] = await invoke<
+        [string[], boolean, string[]]
+      >("paste_files_from_clipboard", {
+        targetDir: folderPath,
+      });
+      if (pastedPaths.length === 0) return;
+
+      const movedLower = new Set(movedSources.map((p) => p.toLowerCase()));
+      const pastedLower = new Set(pastedPaths.map((p) => p.toLowerCase()));
+
+      if (!folderPath) {
+        try {
+          const loaded = await invoke<DesktopItem[]>("get_items_by_paths", {
+            paths: pastedPaths,
+          });
+          if (loaded.length > 0) {
+            setExtraItems((prev) => {
+              const next = { ...prev };
+              for (const it of loaded) {
+                next[it.path] = it;
+              }
+              return next;
+            });
+          }
+        } catch (err) {
+          console.error("Failed to load pasted item metadata:", err);
+        }
+      }
+
+      const currentCfg = configRef.current;
+      if (currentCfg) {
+        const needsConfigUpdate = !folderPath || (isCut && movedLower.size > 0);
+        if (needsConfigUpdate) {
+          const nextFences = currentCfg.fences.map((f) => ({
+            ...f,
+            tabs: f.tabs.map((t) => {
+              if (t.mapped_path) return t;
+              const filtered = t.item_paths.filter((p) => {
+                const low = p.toLowerCase();
+                if (isCut && movedLower.has(low)) return false;
+                if (!folderPath && pastedLower.has(low)) return false;
+                return true;
+              });
+              if (!folderPath && f.id === fenceId && t.id === tab.id) {
+                return { ...t, item_paths: [...filtered, ...pastedPaths] };
+              }
+              return { ...t, item_paths: filtered };
+            }),
+          }));
+          const updatedCfg = { ...currentCfg, fences: nextFences };
+          persistConfig(updatedCfg);
+          await refreshAllFiles(updatedCfg);
+        } else {
+          await refreshAllFiles(currentCfg);
+        }
+      }
+      window.dispatchEvent(new Event("deskbox-refresh-browse"));
+    } catch (err) {
+      console.error("Failed to paste files from context menu:", err);
+    } finally {
+      setTimeout(() => {
+        isDroppingRef.current = false;
+      }, 600);
+    }
+  }, [bodyMenu, persistConfig, refreshAllFiles]);
+
+  const handleRefreshBody = useCallback(async () => {
+    setBodyMenu(null);
+    if (configRef.current) {
+      await refreshAllFiles(configRef.current);
+    }
+    window.dispatchEvent(new Event("deskbox-refresh-browse"));
+  }, [refreshAllFiles]);
+
   if (!config) return null;
 
   const handleUpdateFence = (updated: Fence) => {
@@ -841,6 +1017,8 @@ export const App: React.FC = () => {
       let hoverItemPath: string | null = null;
       let hoverItemFenceId: string | null = null;
       let hoverItemTabId: string | null = null;
+      let hoverItemDirPath: string | null = null;
+      let hoverItemDirName: string | null = null;
       let hoverTabId: string | null = null;
       let hoverTabFenceId: string | null = null;
       let hoverTabFolderPath: string | null = null;
@@ -850,6 +1028,33 @@ export const App: React.FC = () => {
 
       for (const el of els) {
         if (!(el instanceof HTMLElement)) continue;
+        if (
+          !hoverItemDirPath &&
+          el.dataset.dropItemDirPath &&
+          el.dataset.dropItemDirPath.toLowerCase() !== item.path.toLowerCase()
+        ) {
+          // For reorderable fence items, only the center zone triggers "move into folder";
+          // outer edges fall through to normal drag reordering!
+          const isReorderableTarget = Boolean(el.dataset.itemPath) && !fromFolder;
+          let inMoveZone = true;
+          if (isReorderableTarget) {
+            const rect = el.getBoundingClientRect();
+            if (el.dataset.itemLayout === "list" && rect.height > 0) {
+              const ry = (cy - rect.top) / rect.height;
+              inMoveZone = ry >= 0.28 && ry <= 0.72;
+            } else if (rect.width > 0) {
+              const rx = (cx - rect.left) / rect.width;
+              inMoveZone = rx >= 0.25 && rx <= 0.75;
+            }
+          }
+          if (inMoveZone) {
+            hoverItemDirPath = el.dataset.dropItemDirPath;
+            hoverItemDirName = el.dataset.dropItemDirName ?? null;
+            if (!hoverItemPath) {
+              hoverItemPath = hoverItemDirPath;
+            }
+          }
+        }
         if (!hoverItemPath && el.dataset.itemPath) {
           hoverItemPath = el.dataset.itemPath;
           hoverItemFenceId = el.dataset.itemFenceId ?? null;
@@ -870,7 +1075,9 @@ export const App: React.FC = () => {
           hoverFenceFolderPath = el.dataset.dropFolderPath ?? null;
         }
       }
-      const hoverFolderPath = hoverTabId
+      const hoverFolderPath = hoverItemDirPath
+        ? hoverItemDirPath
+        : hoverTabId
         ? hoverTabFolderPath
         : hoverItemPath
         ? null
@@ -884,6 +1091,7 @@ export const App: React.FC = () => {
         hoverFenceId,
         hoverFenceActiveTabId,
         hoverFolderPath,
+        hoverDirName: hoverItemDirPath ? hoverItemDirName : null,
       };
     };
 
@@ -915,6 +1123,7 @@ export const App: React.FC = () => {
         hoverTabId: hit.hoverTabId,
         hoverFenceId: hit.hoverItemPath || hit.hoverTabId ? null : hit.hoverFenceId,
         hoverFolderPath: hit.hoverFolderPath,
+        hoverDirName: hit.hoverDirName,
         isOutsideAllFences: outside,
       });
     };
@@ -1307,9 +1516,15 @@ export const App: React.FC = () => {
               selectedItemPath={
                 selectedItem?.fenceId === fence.id ? selectedItem.path : null
               }
+              pendingRenamePath={
+                selectedItem?.fenceId === fence.id ? pendingRenamePath : null
+              }
               isExternalDragOver={externalHoverFenceId === fence.id}
               draggingItemPath={pointerDrag?.item.path ?? null}
               hoverTargetItemPath={pointerDrag?.hoverItemPath ?? null}
+              hoverDropIntoDirPath={
+                pointerDrag?.hoverDirName ? pointerDrag.hoverFolderPath : null
+              }
               hoverTargetTabId={pointerDrag?.hoverTabId ?? null}
               hoverTargetFenceId={pointerDrag?.hoverFenceId ?? null}
               itemsByTab={itemsByTab}
@@ -1317,19 +1532,56 @@ export const App: React.FC = () => {
               onChangeIconSize={handleChangeFenceIconSize}
               onSelectItem={handleSelectItem}
               onActivateFence={setActiveFenceId}
+              onConsumePendingRename={() => setPendingRenamePath(null)}
               onRenameItem={handleRenameItem}
               onOpenItem={handleOpenItem}
               onStartPointerDrag={handleStartPointerDrag}
               onContextMenuItem={(_x, _y, item, fenceId, tab, isSubfolder) => {
+                setBodyMenu(null);
                 handleNativeItemContextMenu(item, fenceId, tab, isSubfolder);
               }}
               onOpenFenceMenu={(x, y, fenceId) => {
                 setContextMenu(null);
+                setBodyMenu(null);
                 setFenceMenu({ x, y, fenceId });
+              }}
+              onOpenBodyMenu={(x, y, fenceId, tab, folderPath) => {
+                setContextMenu(null);
+                setFenceMenu(null);
+                setBodyMenu({ x, y, fenceId, tab, folderPath });
               }}
             />
           );
         })}
+
+      {bodyMenu && (
+        <div
+          className="item-context-menu"
+          style={{
+            left: Math.max(8, Math.min(bodyMenu.x, window.innerWidth - 196)),
+            top: Math.max(8, Math.min(bodyMenu.y, window.innerHeight - 170)),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            onClick={() => handleCreateNewInBody(true, "新建文件夹")}
+          >
+            <FolderPlus size={13} /> 新建文件夹
+          </button>
+          <button
+            onClick={() => handleCreateNewInBody(false, "新建文本文档.txt")}
+          >
+            <FilePlus size={13} /> 新建文本文档 (.txt)
+          </button>
+          <button onClick={handlePasteInBody}>
+            <ClipboardPaste size={13} /> 粘贴
+          </button>
+          <div className="context-divider" />
+          <button onClick={handleRefreshBody}>
+            <RefreshCw size={13} /> 刷新
+          </button>
+        </div>
+      )}
 
       {fenceMenu && (
         <div
@@ -1382,7 +1634,11 @@ export const App: React.FC = () => {
           </div>
           <div className="item-name">{pointerDrag.item.name}</div>
           {pointerDrag.hoverFolderPath ? (
-            <div className="drag-move-badge">松手移入文件夹</div>
+            <div className="drag-move-badge">
+              {pointerDrag.hoverDirName
+                ? `移入 ${pointerDrag.hoverDirName}`
+                : "松手移入文件夹"}
+            </div>
           ) : (
             pointerDrag.isOutsideAllFences && (
               <div className="drag-eject-badge">松手移回桌面</div>

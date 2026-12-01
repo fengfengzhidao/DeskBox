@@ -1505,6 +1505,37 @@ pub fn paste_files_from_clipboard(
     Ok((pasted_paths, is_cut, moved_sources))
 }
 
+fn create_new_entry_in_dir(dir: &Path, is_dir: bool, base_name: &str) -> Result<String, String> {
+    if !dir.exists() {
+        fs::create_dir_all(dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
+    }
+    let trimmed = base_name.trim();
+    if trimmed.is_empty() {
+        return Err("默认名称不能为空".to_string());
+    }
+    let dest = unique_path_in_dir(dir, std::ffi::OsStr::new(trimmed));
+    if is_dir {
+        fs::create_dir(&dest).map_err(|e| format!("新建文件夹失败: {}", e))?;
+    } else {
+        fs::write(&dest, b"").map_err(|e| format!("新建文件失败: {}", e))?;
+    }
+    notify_shell_path_change(&dest, is_dir, true);
+    Ok(dest.to_string_lossy().to_string())
+}
+
+pub fn create_new_entry(
+    app: &AppHandle,
+    target_dir: Option<&str>,
+    is_dir: bool,
+    base_name: &str,
+) -> Result<String, String> {
+    let dir = match target_dir {
+        Some(d) if !d.trim().is_empty() => PathBuf::from(d),
+        _ => vault_root(app),
+    };
+    create_new_entry_in_dir(&dir, is_dir, base_name)
+}
+
 pub fn rename_item(raw_path: &str, new_name: &str) -> Result<String, String> {
     let old_path = PathBuf::from(raw_path);
     if !old_path.exists() {
@@ -1763,6 +1794,17 @@ mod tests {
         let nested = dst_dir.join("sub");
         fs::create_dir_all(&nested).unwrap();
         assert!(move_item_to_folder(&dst_dir.to_string_lossy(), &nested.to_string_lossy()).is_err());
+
+        // 4. Create new folder & file with automatic deduplication
+        let nf1 = create_new_entry_in_dir(&dst_dir, true, "新建文件夹").unwrap();
+        let nf2 = create_new_entry_in_dir(&dst_dir, true, "新建文件夹").unwrap();
+        assert_eq!(PathBuf::from(&nf1), dst_dir.join("新建文件夹"));
+        assert_eq!(PathBuf::from(&nf2), dst_dir.join("新建文件夹 (1)"));
+
+        let f_new1 = create_new_entry_in_dir(&dst_dir, false, "新建文本文档.txt").unwrap();
+        let f_new2 = create_new_entry_in_dir(&dst_dir, false, "新建文本文档.txt").unwrap();
+        assert_eq!(PathBuf::from(&f_new1), dst_dir.join("新建文本文档.txt"));
+        assert_eq!(PathBuf::from(&f_new2), dst_dir.join("新建文本文档 (1).txt"));
 
         let _ = fs::remove_dir_all(&base);
     }

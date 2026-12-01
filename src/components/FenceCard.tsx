@@ -45,9 +45,11 @@ interface FenceCardProps {
   hideControls?: boolean;
   systemTheme: ResolvedTheme;
   selectedItemPath: string | null;
+  pendingRenamePath?: string | null;
   isExternalDragOver: boolean;
   draggingItemPath: string | null;
   hoverTargetItemPath: string | null;
+  hoverDropIntoDirPath?: string | null;
   hoverTargetTabId: string | null;
   hoverTargetFenceId: string | null;
   itemsByTab: Record<string, DesktopItem[]>;
@@ -55,6 +57,7 @@ interface FenceCardProps {
   onChangeIconSize: (fenceId: string, size: number) => void;
   onSelectItem: (fenceId: string, path: string | null) => void;
   onActivateFence: (fenceId: string) => void;
+  onConsumePendingRename?: () => void;
   onRenameItem: (
     item: DesktopItem,
     newName: string,
@@ -79,6 +82,13 @@ interface FenceCardProps {
     isSubfolder?: boolean
   ) => void;
   onOpenFenceMenu: (x: number, y: number, fenceId: string) => void;
+  onOpenBodyMenu: (
+    x: number,
+    y: number,
+    fenceId: string,
+    tab: FenceTab,
+    folderPath: string | null
+  ) => void;
 }
 
 export const FenceCard: React.FC<FenceCardProps> = ({
@@ -89,9 +99,11 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   hideControls = false,
   systemTheme,
   selectedItemPath,
+  pendingRenamePath,
   isExternalDragOver,
   draggingItemPath,
   hoverTargetItemPath,
+  hoverDropIntoDirPath,
   hoverTargetTabId,
   hoverTargetFenceId,
   itemsByTab,
@@ -99,11 +111,13 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   onChangeIconSize,
   onSelectItem,
   onActivateFence,
+  onConsumePendingRename,
   onRenameItem,
   onOpenItem,
   onStartPointerDrag,
   onContextMenuItem,
   onOpenFenceMenu,
+  onOpenBodyMenu,
 }) => {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
@@ -118,6 +132,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const [renameValue, setRenameValue] = useState("");
   const renameInputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
   const renameSubmittingRef = useRef(false);
+  const renameStartedAtRef = useRef(0);
   const lastSelectedRef = useRef<{ path: string; at: number } | null>(null);
   const renameDelayTimerRef = useRef<number | null>(null);
   const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -245,20 +260,34 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       renameDelayTimerRef.current = null;
     }
     renameSubmittingRef.current = false;
+    renameStartedAtRef.current = Date.now();
     setRenamingPath(item.path);
     setRenameValue(item.name);
   }, []);
 
+  // Auto-enter inline rename when a newly created folder/file appears in this fence
+  useEffect(() => {
+    if (!pendingRenamePath) return;
+    const matched = rawItems.find(
+      (i) => i.path.toLowerCase() === pendingRenamePath.toLowerCase()
+    );
+    if (matched) {
+      startRename(matched);
+      onConsumePendingRename?.();
+    }
+  }, [pendingRenamePath, rawItems, startRename, onConsumePendingRename]);
+
   const rawItemsRef = useRef(rawItems);
   rawItemsRef.current = rawItems;
 
-  // Auto-focus, auto-size textarea, & select filename stem (excluding extension)
+  // Auto-focus, scroll into view, auto-size textarea, & select filename stem (excluding extension)
   useEffect(() => {
     if (!renamingPath) return;
     const targetItem = rawItemsRef.current.find((i) => i.path === renamingPath);
-    const frame = window.requestAnimationFrame(() => {
+    const focusAndSelect = () => {
       const input = renameInputRef.current;
       if (!input) return;
+      input.scrollIntoView({ block: "nearest" });
       if (input instanceof HTMLTextAreaElement) {
         input.style.height = "auto";
         input.style.height = `${input.scrollHeight}px`;
@@ -272,8 +301,14 @@ export const FenceCard: React.FC<FenceCardProps> = ({
         }
       }
       input.select();
-    });
-    return () => window.cancelAnimationFrame(frame);
+    };
+    const frame = window.requestAnimationFrame(focusAndSelect);
+    // Secondary pass after context-menu teardown so focus & selection reliably stick
+    const timer = window.setTimeout(focusAndSelect, 45);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
   }, [renamingPath]);
 
   // F2 keyboard shortcut to rename currently selected item in this fence
@@ -300,7 +335,12 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   }, []);
 
   const commitItemRename = useCallback(
-    async (item: DesktopItem) => {
+    async (item: DesktopItem, fromBlur = false) => {
+      // Guard against transient blur caused by context-menu dismissal right as rename opens
+      if (fromBlur && Date.now() - renameStartedAtRef.current < 150) {
+        renameInputRef.current?.focus();
+        return;
+      }
       if (renameSubmittingRef.current) return;
       renameSubmittingRef.current = true;
       const trimmed = renameValue.trim();
@@ -902,6 +942,20 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                 onSelectItem(fence.id, null);
               }
             }}
+            onContextMenu={(e) => {
+              if (!activeTab) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onActivateFence(fence.id);
+              onSelectItem(fence.id, null);
+              onOpenBodyMenu(
+                e.clientX,
+                e.clientY,
+                fence.id,
+                activeTab,
+                currentBrowseFolder?.path ?? activeTab.mapped_path ?? null
+              );
+            }}
           >
             {browseLoading ? (
               <div className="fence-empty">正在读取文件夹...</div>
@@ -917,8 +971,12 @@ export const FenceCard: React.FC<FenceCardProps> = ({
               <div className="items-grid">
                 {activeItems.map((item) => {
                   const isDraggingSelf = draggingItemPath === item.path;
+                  const isDropIntoDir =
+                    hoverDropIntoDirPath === item.path && !isDraggingSelf;
                   const isDropTarget =
-                    hoverTargetItemPath === item.path && !isDraggingSelf;
+                    hoverTargetItemPath === item.path &&
+                    !isDraggingSelf &&
+                    !isDropIntoDir;
                   const isSelected = selectedItemPath === item.path;
                   const isRenaming = renamingPath === item.path;
                   return (
@@ -926,9 +984,14 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                       key={item.path}
                       className={`desktop-item ${
                         isSelected ? "selected" : ""
-                      } ${isDropTarget ? "item-drag-over" : ""} ${
-                        isDraggingSelf ? "item-dragging" : ""
-                      }`}
+                      } ${
+                        isDropIntoDir
+                          ? "item-drop-into-folder"
+                          : isDropTarget
+                          ? "item-drag-over"
+                          : ""
+                      } ${isDraggingSelf ? "item-dragging" : ""}`}
+                      data-item-layout="grid"
                       data-item-path={
                         !isBrowsingSubfolder ? item.path : undefined
                       }
@@ -938,6 +1001,8 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                       data-item-tab-id={
                         !isBrowsingSubfolder ? activeTab?.id : undefined
                       }
+                      data-drop-item-dir-path={item.is_dir ? item.path : undefined}
+                      data-drop-item-dir-name={item.is_dir ? item.name : undefined}
                       onMouseDown={(e) => {
                         pointerDownPosRef.current = {
                           x: e.clientX,
@@ -1011,10 +1076,11 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                             e.currentTarget.style.height = "auto";
                             e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`;
                           }}
+                          autoFocus
                           onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => e.stopPropagation()}
                           onDoubleClick={(e) => e.stopPropagation()}
-                          onBlur={() => commitItemRename(item)}
+                          onBlur={() => commitItemRename(item, true)}
                           onKeyDown={(e) => {
                             e.stopPropagation();
                             if (e.key === "Enter") {
@@ -1037,8 +1103,12 @@ export const FenceCard: React.FC<FenceCardProps> = ({
               <div className="items-list">
                 {activeItems.map((item) => {
                   const isDraggingSelf = draggingItemPath === item.path;
+                  const isDropIntoDir =
+                    hoverDropIntoDirPath === item.path && !isDraggingSelf;
                   const isDropTarget =
-                    hoverTargetItemPath === item.path && !isDraggingSelf;
+                    hoverTargetItemPath === item.path &&
+                    !isDraggingSelf &&
+                    !isDropIntoDir;
                   const isSelected = selectedItemPath === item.path;
                   const isRenaming = renamingPath === item.path;
                   return (
@@ -1046,9 +1116,14 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                       key={item.path}
                       className={`desktop-list-item ${
                         isSelected ? "selected" : ""
-                      } ${isDropTarget ? "list-item-drag-over" : ""} ${
-                        isDraggingSelf ? "item-dragging" : ""
-                      }`}
+                      } ${
+                        isDropIntoDir
+                          ? "item-drop-into-folder"
+                          : isDropTarget
+                          ? "list-item-drag-over"
+                          : ""
+                      } ${isDraggingSelf ? "item-dragging" : ""}`}
+                      data-item-layout="list"
                       data-item-path={
                         !isBrowsingSubfolder ? item.path : undefined
                       }
@@ -1058,6 +1133,8 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                       data-item-tab-id={
                         !isBrowsingSubfolder ? activeTab?.id : undefined
                       }
+                      data-drop-item-dir-path={item.is_dir ? item.path : undefined}
+                      data-drop-item-dir-name={item.is_dir ? item.name : undefined}
                       onMouseDown={(e) => {
                         pointerDownPosRef.current = {
                           x: e.clientX,
@@ -1120,10 +1197,11 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                           className="list-item-rename-input"
                           value={renameValue}
                           onChange={(e) => setRenameValue(e.target.value)}
+                          autoFocus
                           onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => e.stopPropagation()}
                           onDoubleClick={(e) => e.stopPropagation()}
-                          onBlur={() => commitItemRename(item)}
+                          onBlur={() => commitItemRename(item, true)}
                           onKeyDown={(e) => {
                             e.stopPropagation();
                             if (e.key === "Enter") {

@@ -16,3 +16,8 @@ Thumbs.db
 .idea/
 .env
 .env.local
+
+
+# Local media & subtitle files
+*.mp4
+*.srt

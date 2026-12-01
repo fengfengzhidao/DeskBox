@@ -120,6 +120,16 @@ async fn paste_files_from_clipboard(
 }
 
 #[tauri::command]
+fn create_new_entry(
+    app: AppHandle,
+    target_dir: Option<String>,
+    is_dir: bool,
+    base_name: String,
+) -> Result<String, String> {
+    fs_ops::create_new_entry(&app, target_dir.as_deref(), is_dir, &base_name)
+}
+
+#[tauri::command]
 fn rename_item(path: String, new_name: String) -> Result<String, String> {
     fs_ops::rename_item(&path, &new_name)
 }
@@ -381,6 +391,7 @@ pub fn run() {
             move_item_to_vault,
             copy_paths_to_clipboard,
             paste_files_from_clipboard,
+            create_new_entry,
             rename_item,
             reveal_in_explorer,
             path_exists,
