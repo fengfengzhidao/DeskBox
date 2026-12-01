@@ -263,25 +263,84 @@ pub fn download_and_install_update(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 fn launch_installer(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
-        if ext == "msi" {
-            std::process::Command::new("msiexec")
-                .arg("/i")
-                .arg(path)
-                .spawn()
-                .map_err(|e| format!("启动 MSI 安装程序失败：{}", e))?;
+        let current_pid = std::process::id();
+        let current_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let installer_str = path.to_string_lossy().to_string();
+
+        let install_cmd = if ext == "msi" {
+            format!(
+                "Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', {}, '/qn', '/norestart') -Wait",
+                ps_single_quote(&installer_str)
+            )
         } else {
-            std::process::Command::new(path)
-                .spawn()
-                .map_err(|e| format!("启动安装程序失败：{}", e))?;
-        }
+            // Tauri NSIS installer supports /S for fully silent in-place upgrade
+            format!(
+                "Start-Process -FilePath {} -ArgumentList '/S' -Wait",
+                ps_single_quote(&installer_str)
+            )
+        };
+
+        let script = format!(
+            "$ErrorActionPreference = 'SilentlyContinue'\r\n\
+             try {{ Wait-Process -Id {pid} -Timeout 15 }} catch {{}}\r\n\
+             Start-Sleep -Milliseconds 300\r\n\
+             {install_cmd}\r\n\
+             Start-Sleep -Milliseconds 500\r\n\
+             $exe = {exe}\r\n\
+             $fallback = Join-Path $env:LOCALAPPDATA 'DeskBox\\deskbox.exe'\r\n\
+             if ($exe -and (Test-Path -LiteralPath $exe)) {{\r\n\
+                 Start-Process -FilePath $exe\r\n\
+             }} elseif (Test-Path -LiteralPath $fallback) {{\r\n\
+                 Start-Process -FilePath $fallback\r\n\
+             }}\r\n\
+             Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force\r\n",
+            pid = current_pid,
+            install_cmd = install_cmd,
+            exe = ps_single_quote(&current_exe),
+        );
+
+        let script_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("deskbox-silent-update-{}.ps1", current_pid));
+        // Write with UTF-8 BOM so Windows PowerShell 5.1 reads non-ASCII paths accurately
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(script.as_bytes());
+        fs::write(&script_path, bytes).map_err(|e| format!("写入静默更新脚本失败：{}", e))?;
+
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("启动静默更新程序失败：{}", e))?;
+
         Ok(())
     }
 
