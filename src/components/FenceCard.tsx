@@ -82,6 +82,7 @@ interface FenceCardProps {
     isSubfolder?: boolean
   ) => void;
   onOpenFenceMenu: (x: number, y: number, fenceId: string) => void;
+  onOpenTabMenu: (x: number, y: number, fenceId: string, tab: FenceTab) => void;
   onOpenBodyMenu: (
     x: number,
     y: number,
@@ -117,6 +118,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   onStartPointerDrag,
   onContextMenuItem,
   onOpenFenceMenu,
+  onOpenTabMenu,
   onOpenBodyMenu,
 }) => {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
@@ -749,6 +751,11 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                     e.stopPropagation();
                     setEditingTabId(tab.id);
                     setEditingTitle(tab.title);
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onOpenTabMenu(e.clientX, e.clientY, fence.id, tab);
                   }}
                   title={
                     tab.mapped_path ? `映射目录: ${tab.mapped_path}` : "双击重命名标签"

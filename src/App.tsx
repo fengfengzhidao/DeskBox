@@ -42,6 +42,13 @@ interface FenceMenuState {
   fenceId: string;
 }
 
+interface TabMenuState {
+  x: number;
+  y: number;
+  fenceId: string;
+  tab: FenceTab;
+}
+
 interface BodyMenuState {
   x: number;
   y: number;
@@ -76,6 +83,7 @@ export const App: React.FC = () => {
   );
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [fenceMenu, setFenceMenu] = useState<FenceMenuState | null>(null);
+  const [tabMenu, setTabMenu] = useState<TabMenuState | null>(null);
   const [bodyMenu, setBodyMenu] = useState<BodyMenuState | null>(null);
   const [pointerDrag, setPointerDrag] = useState<PointerDragState | null>(null);
   const [selectedItem, setSelectedItem] = useState<{
@@ -392,13 +400,14 @@ export const App: React.FC = () => {
   // Close context menus on global click / escape & keep mouse events active while dragging or menu open
   useEffect(() => {
     invoke("set_modal_open", {
-      open: Boolean(contextMenu || fenceMenu || bodyMenu || pointerDrag),
+      open: Boolean(contextMenu || fenceMenu || tabMenu || bodyMenu || pointerDrag),
     }).catch(console.error);
-    if (!contextMenu && !fenceMenu && !bodyMenu) return;
+    if (!contextMenu && !fenceMenu && !tabMenu && !bodyMenu) return;
 
     const close = () => {
       setContextMenu(null);
       setFenceMenu(null);
+      setTabMenu(null);
       setBodyMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
@@ -410,7 +419,7 @@ export const App: React.FC = () => {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKey);
     };
-  }, [contextMenu, fenceMenu, bodyMenu, pointerDrag]);
+  }, [contextMenu, fenceMenu, tabMenu, bodyMenu, pointerDrag]);
 
   // Listen to native OS file drag-and-drop onto desktop fences
   useEffect(() => {
@@ -1320,6 +1329,67 @@ export const App: React.FC = () => {
     persistConfig({ ...latestCfg, fences: [...latestCfg.fences, newFence] });
   };
 
+  const handleAddTabFromMenu = (fenceId: string) => {
+    setFenceMenu(null);
+    setTabMenu(null);
+    const latestCfg = configRef.current ?? config;
+    const nextFences = latestCfg.fences.map((f) => {
+      if (f.id !== fenceId) return f;
+      const newTabId = `tab-${Date.now()}`;
+      const newTab: FenceTab = {
+        id: newTabId,
+        title: `标签 ${f.tabs.length + 1}`,
+        mapped_path: null,
+        item_paths: [],
+      };
+      return {
+        ...f,
+        tabs: [...f.tabs, newTab],
+        active_tab_id: newTabId,
+        collapsed: false,
+      };
+    });
+    persistConfig({ ...latestCfg, fences: nextFences });
+  };
+
+  const handleDissolveTab = async (fenceId: string, tabId: string) => {
+    setTabMenu(null);
+    const latestCfg = configRef.current ?? config;
+    const targetFence = latestCfg.fences.find((f) => f.id === fenceId);
+    const targetTab = targetFence?.tabs.find((t) => t.id === tabId);
+    if (targetTab && !targetTab.mapped_path && targetTab.item_paths.length > 0) {
+      isDroppingRef.current = true;
+      for (const p of targetTab.item_paths) {
+        try {
+          const restored = await invoke<string>("restore_to_desktop", { path: p });
+          restoredIgnoreSet.current.add(restored.toLowerCase());
+          restoredIgnoreSet.current.add(p.toLowerCase());
+        } catch {
+          // ignore non-vault paths
+        }
+      }
+      setTimeout(() => {
+        isDroppingRef.current = false;
+      }, 600);
+    }
+
+    const nextFences = latestCfg.fences
+      .map((f) => {
+        if (f.id !== fenceId) return f;
+        const remaining = f.tabs.filter((t) => t.id !== tabId);
+        if (remaining.length === 0) return null;
+        return {
+          ...f,
+          tabs: remaining,
+          active_tab_id:
+            f.active_tab_id === tabId ? remaining[0].id : f.active_tab_id,
+        };
+      })
+      .filter((f): f is Fence => f !== null);
+
+    persistConfig({ ...latestCfg, fences: nextFences });
+  };
+
   const handleDissolveFence = async (fenceId: string) => {
     setFenceMenu(null);
     const latestCfg = configRef.current ?? config;
@@ -1538,16 +1608,25 @@ export const App: React.FC = () => {
               onStartPointerDrag={handleStartPointerDrag}
               onContextMenuItem={(_x, _y, item, fenceId, tab, isSubfolder) => {
                 setBodyMenu(null);
+                setTabMenu(null);
                 handleNativeItemContextMenu(item, fenceId, tab, isSubfolder);
               }}
               onOpenFenceMenu={(x, y, fenceId) => {
                 setContextMenu(null);
                 setBodyMenu(null);
+                setTabMenu(null);
                 setFenceMenu({ x, y, fenceId });
+              }}
+              onOpenTabMenu={(x, y, fenceId, tab) => {
+                setContextMenu(null);
+                setFenceMenu(null);
+                setBodyMenu(null);
+                setTabMenu({ x, y, fenceId, tab });
               }}
               onOpenBodyMenu={(x, y, fenceId, tab, folderPath) => {
                 setContextMenu(null);
                 setFenceMenu(null);
+                setTabMenu(null);
                 setBodyMenu({ x, y, fenceId, tab, folderPath });
               }}
             />
@@ -1583,17 +1662,42 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {tabMenu && (
+        <div
+          className="item-context-menu"
+          style={{
+            left: Math.max(8, Math.min(tabMenu.x, window.innerWidth - 196)),
+            top: Math.max(8, Math.min(tabMenu.y, window.innerHeight - 120)),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button onClick={() => handleAddTabFromMenu(tabMenu.fenceId)}>
+            <Plus size={13} /> 添加标签
+          </button>
+          <div className="context-divider" />
+          <button
+            className="danger"
+            onClick={() => handleDissolveTab(tabMenu.fenceId, tabMenu.tab.id)}
+          >
+            <Trash2 size={13} /> 解散标签
+          </button>
+        </div>
+      )}
+
       {fenceMenu && (
         <div
           className="item-context-menu"
           style={{
             left: Math.max(8, Math.min(fenceMenu.x, window.innerWidth - 196)),
-            top: Math.max(8, Math.min(fenceMenu.y, window.innerHeight - 140)),
+            top: Math.max(8, Math.min(fenceMenu.y, window.innerHeight - 170)),
           }}
           onClick={(e) => e.stopPropagation()}
         >
           <button onClick={handleCreateFenceFromOverlay}>
             <Plus size={13} /> 新建分区
+          </button>
+          <button onClick={() => handleAddTabFromMenu(fenceMenu.fenceId)}>
+            <Plus size={13} /> 添加标签
           </button>
           <button
             onClick={() => {
