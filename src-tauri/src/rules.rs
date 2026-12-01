@@ -30,6 +30,10 @@ pub struct Fence {
     pub view_mode: String,
     #[serde(default)]
     pub locked: bool,
+    #[serde(default)]
+    pub icon_size: Option<u32>,
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +59,10 @@ fn default_icon_size() -> u32 {
     36
 }
 
+fn default_theme_mode() -> String {
+    "system".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub schema_version: u32,
@@ -74,6 +82,10 @@ pub struct AppConfig {
     pub double_click_hide_desktop: bool,
     #[serde(default = "default_icon_size")]
     pub icon_size: u32,
+    #[serde(default)]
+    pub hide_fence_controls: bool,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
 }
 
 impl Default for AppConfig {
@@ -91,6 +103,8 @@ impl Default for AppConfig {
             show_shortcut_arrow: true,
             double_click_hide_desktop: true,
             icon_size: default_icon_size(),
+            hide_fence_controls: false,
+            theme_mode: default_theme_mode(),
         }
     }
 }

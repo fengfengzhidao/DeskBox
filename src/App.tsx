@@ -15,6 +15,7 @@ import {
 import { FenceCard } from "./components/FenceCard";
 import { AppConfig, DesktopItem, Fence, FenceTab, HitRect } from "./types";
 import { clampFenceToViewport, computeNewFencePosition } from "./utils/snap";
+import { useResolvedTheme } from "./utils/systemTheme";
 
 interface ContextMenuState {
   x: number;
@@ -55,6 +56,10 @@ export const App: React.FC = () => {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [fenceMenu, setFenceMenu] = useState<FenceMenuState | null>(null);
   const [pointerDrag, setPointerDrag] = useState<PointerDragState | null>(null);
+  const [selectedItem, setSelectedItem] = useState<{
+    fenceId: string;
+    path: string;
+  } | null>(null);
   const [viewportSize, setViewportSize] = useState<{
     width: number;
     height: number;
@@ -65,6 +70,7 @@ export const App: React.FC = () => {
 
   const configRef = useRef<AppConfig | null>(null);
   configRef.current = config;
+  const resolvedTheme = useResolvedTheme(config?.theme_mode);
 
   // Keep track of paths explicitly restored to Desktop so auto-organize won't immediately pull them back
   const restoredIgnoreSet = useRef<Set<string>>(new Set());
@@ -78,24 +84,55 @@ export const App: React.FC = () => {
   }, []);
 
   const iconSizeSaveTimer = useRef<number | null>(null);
-  const handleChangeIconSize = useCallback((size: number) => {
-    const latest = configRef.current;
-    if (!latest) return;
-    const clamped = Math.max(20, Math.min(64, Math.round(size)));
-    const next: AppConfig = { ...latest, icon_size: clamped };
-    setConfig(next);
-    configRef.current = next;
-    if (iconSizeSaveTimer.current !== null) {
-      window.clearTimeout(iconSizeSaveTimer.current);
-    }
-    iconSizeSaveTimer.current = window.setTimeout(() => {
-      if (configRef.current) {
-        invoke("save_app_config", { config: configRef.current }).catch(
-          console.error
-        );
+  const handleChangeFenceIconSize = useCallback(
+    (fenceId: string, size: number) => {
+      const latest = configRef.current;
+      if (!latest) return;
+      const clamped = Math.max(20, Math.min(64, Math.round(size)));
+      const next: AppConfig = {
+        ...latest,
+        fences: latest.fences.map((f) =>
+          f.id === fenceId ? { ...f, icon_size: clamped } : f
+        ),
+      };
+      setConfig(next);
+      configRef.current = next;
+      if (iconSizeSaveTimer.current !== null) {
+        window.clearTimeout(iconSizeSaveTimer.current);
       }
-    }, 180);
-  }, []);
+      iconSizeSaveTimer.current = window.setTimeout(() => {
+        if (configRef.current) {
+          invoke("save_app_config", { config: configRef.current }).catch(
+            console.error
+          );
+        }
+      }, 180);
+    },
+    []
+  );
+
+  const handleSelectItem = useCallback(
+    (fenceId: string, path: string | null) => {
+      if (!path) {
+        setSelectedItem((prev) => (prev?.fenceId === fenceId ? null : prev));
+      } else {
+        setSelectedItem({ fenceId, path });
+      }
+    },
+    []
+  );
+
+  // Clear selection on Escape
+  useEffect(() => {
+    if (!selectedItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSelectedItem(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedItem]);
 
   const hydrateExternalItems = useCallback(
     async (cfg: AppConfig, currentDesktopItems: DesktopItem[]) => {
@@ -445,6 +482,81 @@ export const App: React.FC = () => {
     return map;
   }, [desktopItems, extraItems]);
 
+  const handleRenameItem = useCallback(
+    async (
+      item: DesktopItem,
+      newName: string,
+      fenceId: string,
+      tab: FenceTab,
+      isSubfolder: boolean
+    ): Promise<string | null> => {
+      isDroppingRef.current = true;
+      try {
+        const newPath = await invoke<string>("rename_item", {
+          path: item.path,
+          newName,
+        });
+
+        if (isSubfolder) {
+          setSelectedItem({ fenceId, path: newPath });
+          return newPath;
+        }
+
+        if (tab.mapped_path) {
+          setSelectedItem({ fenceId, path: newPath });
+          if (configRef.current) {
+            await refreshAllFiles(configRef.current);
+          }
+          return newPath;
+        }
+
+        // Regular fence item: update item metadata cache & persisted item_paths
+        try {
+          const loaded = await invoke<DesktopItem[]>("get_items_by_paths", {
+            paths: [newPath],
+          });
+          if (loaded.length > 0) {
+            setExtraItems((prev) => {
+              const next = { ...prev };
+              delete next[item.path];
+              next[newPath] = loaded[0];
+              return next;
+            });
+          }
+        } catch (err) {
+          console.error("Failed to reload renamed item:", err);
+        }
+
+        const latestCfg = configRef.current;
+        if (latestCfg) {
+          const oldLower = item.path.toLowerCase();
+          const nextFences = latestCfg.fences.map((f) => ({
+            ...f,
+            tabs: f.tabs.map((t) =>
+              t.mapped_path
+                ? t
+                : {
+                    ...t,
+                    item_paths: t.item_paths.map((p) =>
+                      p.toLowerCase() === oldLower ? newPath : p
+                    ),
+                  }
+            ),
+          }));
+          persistConfig({ ...latestCfg, fences: nextFences });
+        }
+
+        setSelectedItem({ fenceId, path: newPath });
+        return newPath;
+      } finally {
+        setTimeout(() => {
+          isDroppingRef.current = false;
+        }, 500);
+      }
+    },
+    [persistConfig, refreshAllFiles]
+  );
+
   if (!config) return null;
 
   const handleUpdateFence = (updated: Fence) => {
@@ -680,14 +792,15 @@ export const App: React.FC = () => {
   const handleNativeItemContextMenu = async (
     item: DesktopItem,
     fenceId: string,
-    tab: FenceTab
+    tab: FenceTab,
+    isSubfolder = false
   ) => {
     setFenceMenu(null);
     setContextMenu(null);
     try {
       const action = await invoke<string>("show_native_context_menu", {
         path: item.path,
-        allowEject: !tab.mapped_path,
+        allowEject: !tab.mapped_path && !isSubfolder,
       });
 
       if (action === "ejected") {
@@ -816,7 +929,9 @@ export const App: React.FC = () => {
 
   return (
     <div
-      className="desktop-canvas"
+      className={`desktop-canvas ${
+        resolvedTheme === "light" ? "app-theme-light" : "app-theme-dark"
+      }`}
       onContextMenu={(e) => e.preventDefault()}
     >
       {!config.fences_hidden &&
@@ -836,7 +951,12 @@ export const App: React.FC = () => {
               fence={fence}
               otherFences={visibleFences.filter((f) => f.id !== fence.id)}
               opacity={config.fence_opacity ?? 0.72}
-              iconSize={config.icon_size ?? 36}
+              iconSize={fence.icon_size ?? config.icon_size ?? 36}
+              hideControls={Boolean(config.hide_fence_controls)}
+              systemTheme={resolvedTheme}
+              selectedItemPath={
+                selectedItem?.fenceId === fence.id ? selectedItem.path : null
+              }
               isExternalDragOver={externalHoverFenceId === fence.id}
               draggingItemPath={pointerDrag?.item.path ?? null}
               hoverTargetItemPath={pointerDrag?.hoverItemPath ?? null}
@@ -844,11 +964,13 @@ export const App: React.FC = () => {
               hoverTargetFenceId={pointerDrag?.hoverFenceId ?? null}
               itemsByTab={itemsByTab}
               onUpdate={handleUpdateFence}
-              onChangeIconSize={handleChangeIconSize}
+              onChangeIconSize={handleChangeFenceIconSize}
+              onSelectItem={handleSelectItem}
+              onRenameItem={handleRenameItem}
               onOpenItem={handleOpenItem}
               onStartPointerDrag={handleStartPointerDrag}
-              onContextMenuItem={(_x, _y, item, fenceId, tab) => {
-                handleNativeItemContextMenu(item, fenceId, tab);
+              onContextMenuItem={(_x, _y, item, fenceId, tab, isSubfolder) => {
+                handleNativeItemContextMenu(item, fenceId, tab, isSubfolder);
               }}
               onOpenFenceMenu={(x, y, fenceId) => {
                 setContextMenu(null);

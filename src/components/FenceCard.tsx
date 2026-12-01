@@ -1,8 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
+  ArrowLeft,
   ArrowUpDown,
+  Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
+  ExternalLink,
   File as FileIcon,
   Folder as FolderIcon,
   FolderOpen,
@@ -10,6 +16,7 @@ import {
   List,
   Lock,
   MoreHorizontal,
+  Palette,
   Plus,
   Search,
   Unlock,
@@ -17,12 +24,27 @@ import {
 } from "lucide-react";
 import { DesktopItem, Fence, FenceTab } from "../types";
 import { ResizeDir, snapFencePosition, snapFenceResize } from "../utils/snap";
+import { ResolvedTheme } from "../utils/systemTheme";
+import {
+  computeThemeAlpha,
+  FENCE_THEMES,
+  getSelectedThemeId,
+  resolveFenceTheme,
+} from "../utils/themes";
+
+interface BrowseCrumb {
+  name: string;
+  path: string;
+}
 
 interface FenceCardProps {
   fence: Fence;
   otherFences: Fence[];
   opacity: number;
   iconSize: number;
+  hideControls?: boolean;
+  systemTheme: ResolvedTheme;
+  selectedItemPath: string | null;
   isExternalDragOver: boolean;
   draggingItemPath: string | null;
   hoverTargetItemPath: string | null;
@@ -30,7 +52,15 @@ interface FenceCardProps {
   hoverTargetFenceId: string | null;
   itemsByTab: Record<string, DesktopItem[]>;
   onUpdate: (updated: Fence) => void;
-  onChangeIconSize: (size: number) => void;
+  onChangeIconSize: (fenceId: string, size: number) => void;
+  onSelectItem: (fenceId: string, path: string | null) => void;
+  onRenameItem: (
+    item: DesktopItem,
+    newName: string,
+    fenceId: string,
+    tab: FenceTab,
+    isSubfolder: boolean
+  ) => Promise<string | null>;
   onOpenItem: (path: string) => void;
   onStartPointerDrag: (
     e: React.MouseEvent,
@@ -43,7 +73,8 @@ interface FenceCardProps {
     y: number,
     item: DesktopItem,
     fenceId: string,
-    tab: FenceTab
+    tab: FenceTab,
+    isSubfolder?: boolean
   ) => void;
   onOpenFenceMenu: (x: number, y: number, fenceId: string) => void;
 }
@@ -53,6 +84,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   otherFences,
   opacity,
   iconSize,
+  hideControls = false,
+  systemTheme,
+  selectedItemPath,
   isExternalDragOver,
   draggingItemPath,
   hoverTargetItemPath,
@@ -61,6 +95,8 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   itemsByTab,
   onUpdate,
   onChangeIconSize,
+  onSelectItem,
+  onRenameItem,
   onOpenItem,
   onStartPointerDrag,
   onContextMenuItem,
@@ -71,13 +107,88 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [sortAsc, setSortAsc] = useState(true);
-  const [sizeToast, setSizeToast] = useState<number | null>(null);
+  const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [showThemePicker, setShowThemePicker] = useState(false);
+
+  // Inline item rename state
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const renameInputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const renameSubmittingRef = useRef(false);
+  const lastSelectedRef = useRef<{ path: string; at: number } | null>(null);
+  const renameDelayTimerRef = useRef<number | null>(null);
+  const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Per-tab folder drill-down stack
+  const [browseStacks, setBrowseStacks] = useState<Record<string, BrowseCrumb[]>>(
+    {}
+  );
+  const [browseItems, setBrowseItems] = useState<DesktopItem[]>([]);
+  const [browseLoading, setBrowseLoading] = useState(false);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const iconSizeRef = useRef(iconSize);
   iconSizeRef.current = iconSize;
+  const fenceIdRef = useRef(fence.id);
+  fenceIdRef.current = fence.id;
   const toastTimerRef = useRef<number | null>(null);
 
+  const showToast = useCallback((msg: string, duration = 1400) => {
+    setStatusToast(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setStatusToast(null);
+    }, duration);
+  }, []);
+
+  const activeTab: FenceTab | undefined =
+    fence.tabs.find((t) => t.id === fence.active_tab_id) ?? fence.tabs[0];
+  const currentStack: BrowseCrumb[] = activeTab
+    ? browseStacks[activeTab.id] ?? []
+    : [];
+  const currentBrowseFolder =
+    currentStack.length > 0 ? currentStack[currentStack.length - 1] : null;
+  const isBrowsingSubfolder = currentBrowseFolder !== null;
+
+  const loadBrowseFolder = useCallback(async (folderPath: string) => {
+    setBrowseLoading(true);
+    try {
+      const items = await invoke<DesktopItem[]>("get_mapped_folder_items", {
+        folderPath,
+      });
+      setBrowseItems(items);
+    } catch (err) {
+      console.error("Failed to list folder:", err);
+      setBrowseItems([]);
+    } finally {
+      setBrowseLoading(false);
+    }
+  }, []);
+
+  // Load items whenever currentBrowseFolder changes
+  useEffect(() => {
+    if (!currentBrowseFolder) {
+      setBrowseItems([]);
+      return;
+    }
+    loadBrowseFolder(currentBrowseFolder.path);
+  }, [currentBrowseFolder, loadBrowseFolder]);
+
+  // Auto-refresh active subfolder on FS changes
+  useEffect(() => {
+    if (!currentBrowseFolder) return;
+    const folderPath = currentBrowseFolder.path;
+    const unlistenPromise = listen("desktop-fs-changed", () => {
+      loadBrowseFolder(folderPath);
+    });
+    return () => {
+      unlistenPromise.then((u) => u());
+    };
+  }, [currentBrowseFolder, loadBrowseFolder]);
+
+  // Per-fence Ctrl + Wheel icon zoom
   useEffect(() => {
     const el = cardRef.current;
     if (!el) return;
@@ -88,15 +199,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       const delta = e.deltaY < 0 ? 2 : -2;
       const next = Math.max(20, Math.min(64, iconSizeRef.current + delta));
       if (next !== iconSizeRef.current) {
-        onChangeIconSize(next);
+        onChangeIconSize(fenceIdRef.current, next);
       }
-      setSizeToast(next);
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current);
-      }
-      toastTimerRef.current = window.setTimeout(() => {
-        setSizeToast(null);
-      }, 1200);
+      showToast(`图标 ${next}px`, 1200);
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => {
@@ -104,8 +209,224 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (renameDelayTimerRef.current !== null) {
+        window.clearTimeout(renameDelayTimerRef.current);
+      }
     };
-  }, [onChangeIconSize]);
+  }, [onChangeIconSize, showToast]);
+
+  // Close theme picker when clicking outside
+  useEffect(() => {
+    if (!showThemePicker) return;
+    const close = () => setShowThemePicker(false);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [showThemePicker]);
+
+  const rawItems = isBrowsingSubfolder
+    ? browseItems
+    : activeTab
+    ? itemsByTab[activeTab.id] ?? []
+    : [];
+
+  const activeItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return rawItems;
+    return rawItems.filter((i) => i.name.toLowerCase().includes(q));
+  }, [rawItems, searchQuery]);
+
+  const startRename = useCallback((item: DesktopItem) => {
+    if (renameDelayTimerRef.current !== null) {
+      window.clearTimeout(renameDelayTimerRef.current);
+      renameDelayTimerRef.current = null;
+    }
+    renameSubmittingRef.current = false;
+    setRenamingPath(item.path);
+    setRenameValue(item.name);
+  }, []);
+
+  const rawItemsRef = useRef(rawItems);
+  rawItemsRef.current = rawItems;
+
+  // Auto-focus, auto-size textarea, & select filename stem (excluding extension)
+  useEffect(() => {
+    if (!renamingPath) return;
+    const targetItem = rawItemsRef.current.find((i) => i.path === renamingPath);
+    const frame = window.requestAnimationFrame(() => {
+      const input = renameInputRef.current;
+      if (!input) return;
+      if (input instanceof HTMLTextAreaElement) {
+        input.style.height = "auto";
+        input.style.height = `${input.scrollHeight}px`;
+      }
+      input.focus();
+      if (targetItem && !targetItem.is_dir && !targetItem.is_shortcut) {
+        const dotIdx = targetItem.name.lastIndexOf(".");
+        if (dotIdx > 0) {
+          input.setSelectionRange(0, dotIdx);
+          return;
+        }
+      }
+      input.select();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [renamingPath]);
+
+  // F2 keyboard shortcut to rename currently selected item in this fence
+  useEffect(() => {
+    if (!selectedItemPath || renamingPath) return;
+    const matched = activeItems.find((i) => i.path === selectedItemPath);
+    if (!matched) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "F2") {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA") return;
+        e.preventDefault();
+        startRename(matched);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedItemPath, renamingPath, activeItems, startRename]);
+
+  const cancelRename = useCallback(() => {
+    setRenamingPath(null);
+    setRenameValue("");
+  }, []);
+
+  const commitItemRename = useCallback(
+    async (item: DesktopItem) => {
+      if (renameSubmittingRef.current) return;
+      renameSubmittingRef.current = true;
+      const trimmed = renameValue.trim();
+      setRenamingPath(null);
+
+      if (!trimmed || trimmed === item.name || !activeTab) {
+        renameSubmittingRef.current = false;
+        return;
+      }
+
+      try {
+        const newPath = await onRenameItem(
+          item,
+          trimmed,
+          fence.id,
+          activeTab,
+          isBrowsingSubfolder
+        );
+        if (newPath && isBrowsingSubfolder && currentBrowseFolder) {
+          await loadBrowseFolder(currentBrowseFolder.path);
+        }
+      } catch (err) {
+        showToast(String(err), 2400);
+      } finally {
+        renameSubmittingRef.current = false;
+      }
+    },
+    [
+      renameValue,
+      activeTab,
+      onRenameItem,
+      fence.id,
+      isBrowsingSubfolder,
+      currentBrowseFolder,
+      loadBrowseFolder,
+      showToast,
+    ]
+  );
+
+  const handleItemClick = (e: React.MouseEvent, item: DesktopItem) => {
+    e.stopPropagation();
+    if (renamingPath === item.path) return;
+
+    // Ignore click if the pointer actually moved (drag gesture)
+    if (pointerDownPosRef.current) {
+      const dist = Math.hypot(
+        e.clientX - pointerDownPosRef.current.x,
+        e.clientY - pointerDownPosRef.current.y
+      );
+      if (dist > 5) return;
+    }
+
+    const now = Date.now();
+    const isAlreadySelected = selectedItemPath === item.path;
+
+    if (!isAlreadySelected) {
+      if (renameDelayTimerRef.current !== null) {
+        window.clearTimeout(renameDelayTimerRef.current);
+        renameDelayTimerRef.current = null;
+      }
+      onSelectItem(fence.id, item.path);
+      lastSelectedRef.current = { path: item.path, at: now };
+      return;
+    }
+
+    // Only clicking on the filename text of an already-selected item enters rename
+    const clickedLabel = Boolean(
+      (e.target as HTMLElement | null)?.closest(".item-name, .list-item-name")
+    );
+    if (!clickedLabel) return;
+
+    const last = lastSelectedRef.current;
+    const elapsed = last && last.path === item.path ? now - last.at : 999;
+    if (elapsed > 350) {
+      if (renameDelayTimerRef.current !== null) {
+        window.clearTimeout(renameDelayTimerRef.current);
+      }
+      renameDelayTimerRef.current = window.setTimeout(() => {
+        renameDelayTimerRef.current = null;
+        startRename(item);
+      }, 260);
+    }
+  };
+
+  const handleItemDoubleClick = (e: React.MouseEvent, item: DesktopItem) => {
+    e.stopPropagation();
+    if (renamingPath === item.path) return;
+    if (renameDelayTimerRef.current !== null) {
+      window.clearTimeout(renameDelayTimerRef.current);
+      renameDelayTimerRef.current = null;
+    }
+
+    if (item.is_dir && activeTab) {
+      // Drill down into folder right inside this fence card!
+      setSearchQuery("");
+      onSelectItem(fence.id, null);
+      setBrowseStacks((prev) => ({
+        ...prev,
+        [activeTab.id]: [
+          ...(prev[activeTab.id] ?? []),
+          { name: item.name, path: item.path },
+        ],
+      }));
+      return;
+    }
+
+    onOpenItem(item.path);
+  };
+
+  const handleNavigateBack = () => {
+    if (!activeTab) return;
+    onSelectItem(fence.id, null);
+    setBrowseStacks((prev) => {
+      const stack = prev[activeTab.id] ?? [];
+      if (stack.length === 0) return prev;
+      return { ...prev, [activeTab.id]: stack.slice(0, -1) };
+    });
+  };
+
+  const handleNavigateCrumb = (index: number) => {
+    if (!activeTab) return;
+    onSelectItem(fence.id, null);
+    setBrowseStacks((prev) => {
+      const stack = prev[activeTab.id] ?? [];
+      return {
+        ...prev,
+        [activeTab.id]: index < 0 ? [] : stack.slice(0, index + 1),
+      };
+    });
+  };
 
   const dragOffset = useRef<{ dx: number; dy: number } | null>(null);
   const resizeStart = useRef<{
@@ -120,16 +441,8 @@ export const FenceCard: React.FC<FenceCardProps> = ({
 
   const viewMode = fence.view_mode ?? "grid";
   const locked = Boolean(fence.locked);
-
-  const activeTab: FenceTab | undefined =
-    fence.tabs.find((t) => t.id === fence.active_tab_id) ?? fence.tabs[0];
-  const rawItems = activeTab ? itemsByTab[activeTab.id] ?? [] : [];
-
-  const activeItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return rawItems;
-    return rawItems.filter((i) => i.name.toLowerCase().includes(q));
-  }, [rawItems, searchQuery]);
+  const selectedThemeId = getSelectedThemeId(fence.theme);
+  const theme = resolveFenceTheme(fence.theme, systemTheme);
 
   const handleHeaderMouseDown = (e: React.MouseEvent) => {
     if (locked) return;
@@ -263,7 +576,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   };
 
   const handleSortActiveTab = () => {
-    if (!activeTab || activeTab.mapped_path) return;
+    if (!activeTab || activeTab.mapped_path || isBrowsingSubfolder) return;
     const nameByPath = new Map(rawItems.map((i) => [i.path, i.name.toLowerCase()]));
     const nextAsc = !sortAsc;
     setSortAsc(nextAsc);
@@ -298,22 +611,31 @@ export const FenceCard: React.FC<FenceCardProps> = ({
 
   const cardWidth = fence.width;
   const cardHeight = fence.collapsed ? 40 : fence.height;
-  const safeOpacity = Math.max(0.05, Math.min(1, opacity));
+  const effectiveAlpha = computeThemeAlpha(theme, opacity);
   const safeIconSize = Math.max(20, Math.min(64, Math.round(iconSize || 36)));
   const gridCellMin = Math.max(52, safeIconSize + 30);
   const itemFontSize = safeIconSize <= 26 ? 11 : safeIconSize >= 48 ? 13 : 12;
+  const [r, g, b] = theme.rgb;
 
   return (
     <div
       ref={cardRef}
       className={`fence-card ${
+        theme.isLight ? "fence-theme-light" : "fence-theme-dark"
+      } ${
         isExternalDragOver || hoverTargetFenceId === fence.id
           ? "fence-drag-over"
           : ""
       }`}
-      data-drop-fence-id={activeTab && !activeTab.mapped_path ? fence.id : undefined}
+      data-drop-fence-id={
+        activeTab && !activeTab.mapped_path && !isBrowsingSubfolder
+          ? fence.id
+          : undefined
+      }
       data-drop-active-tab-id={
-        activeTab && !activeTab.mapped_path ? activeTab.id : undefined
+        activeTab && !activeTab.mapped_path && !isBrowsingSubfolder
+          ? activeTab.id
+          : undefined
       }
       style={
         {
@@ -321,7 +643,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
           top: fence.y,
           width: cardWidth,
           height: cardHeight,
-          backgroundColor: `rgba(10, 14, 22, ${safeOpacity})`,
+          backgroundColor: `rgba(${r}, ${g}, ${b}, ${effectiveAlpha})`,
+          borderColor: theme.border,
+          "--fence-accent": theme.accent,
           "--icon-size": `${safeIconSize}px`,
           "--grid-cell-min": `${gridCellMin}px`,
           "--item-font-size": `${itemFontSize}px`,
@@ -340,20 +664,24 @@ export const FenceCard: React.FC<FenceCardProps> = ({
         onDoubleClick={handleHeaderDoubleClick}
       >
         <div className="fence-header-left">
-          <button
-            className="header-icon-btn"
-            title={fence.collapsed ? "展开分区" : "收起分区"}
-            onClick={() => onUpdate({ ...fence, collapsed: !fence.collapsed })}
-          >
-            {fence.collapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
-          </button>
-          <button
-            className={`header-icon-btn ${locked ? "is-locked" : ""}`}
-            title={locked ? "已锁定位置（点击解锁）" : "锁定分区位置与大小"}
-            onClick={() => onUpdate({ ...fence, locked: !locked })}
-          >
-            {locked ? <Lock size={13} /> : <Unlock size={13} />}
-          </button>
+          {!hideControls && (
+            <>
+              <button
+                className="header-icon-btn"
+                title={fence.collapsed ? "展开分区" : "收起分区"}
+                onClick={() => onUpdate({ ...fence, collapsed: !fence.collapsed })}
+              >
+                {fence.collapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+              </button>
+              <button
+                className={`header-icon-btn ${locked ? "is-locked" : ""}`}
+                title={locked ? "已锁定位置（点击解锁）" : "锁定分区位置与大小"}
+                onClick={() => onUpdate({ ...fence, locked: !locked })}
+              >
+                {locked ? <Lock size={13} /> : <Unlock size={13} />}
+              </button>
+            </>
+          )}
 
           <div className="fence-tabs-scroll">
             {fence.tabs.map((tab) => {
@@ -366,9 +694,13 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                   }`}
                   data-drop-tab-id={!tab.mapped_path ? tab.id : undefined}
                   data-drop-fence-id={!tab.mapped_path ? fence.id : undefined}
-                  onClick={() =>
-                    onUpdate({ ...fence, active_tab_id: tab.id, collapsed: false })
-                  }
+                  onClick={() => {
+                    if (isActive && isBrowsingSubfolder) {
+                      handleNavigateCrumb(-1);
+                    } else {
+                      onUpdate({ ...fence, active_tab_id: tab.id, collapsed: false });
+                    }
+                  }}
                   onDoubleClick={(e) => {
                     e.stopPropagation();
                     setEditingTabId(tab.id);
@@ -416,7 +748,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
           </div>
         </div>
 
-        {!fence.collapsed && (
+        {!fence.collapsed && !hideControls && (
           <div className="fence-header-right">
             <button
               className="header-icon-btn"
@@ -424,6 +756,16 @@ export const FenceCard: React.FC<FenceCardProps> = ({
               onClick={handleAddTab}
             >
               <Plus size={14} />
+            </button>
+            <button
+              className={`header-icon-btn ${showThemePicker ? "active" : ""}`}
+              title="切换分区主题色"
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowThemePicker((v) => !v);
+              }}
+            >
+              <Palette size={13} />
             </button>
             <button
               className={`header-icon-btn ${showSearch ? "active" : ""}`}
@@ -450,6 +792,81 @@ export const FenceCard: React.FC<FenceCardProps> = ({
         )}
       </div>
 
+      {/* Theme Picker Popover */}
+      {!fence.collapsed && !hideControls && showThemePicker && (
+        <div
+          className="theme-picker-popover"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="theme-picker-title">分区主题配色</div>
+          <div className="theme-swatch-grid">
+            {FENCE_THEMES.map((t) => {
+              const isSelected = t.id === selectedThemeId;
+              return (
+                <button
+                  key={t.id}
+                  className={`theme-swatch ${isSelected ? "active" : ""} ${
+                    t.isLight ? "light-swatch" : ""
+                  } ${t.id === "auto" ? "auto-swatch" : ""}`}
+                  style={{ background: t.swatch }}
+                  title={t.name}
+                  onClick={() => {
+                    onUpdate({ ...fence, theme: t.id });
+                    setShowThemePicker(false);
+                  }}
+                >
+                  {isSelected && <Check size={12} strokeWidth={3} />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Folder Drill-Down Breadcrumb Bar */}
+      {!fence.collapsed && isBrowsingSubfolder && currentBrowseFolder && (
+        <div className="fence-breadcrumb">
+          <button
+            className="breadcrumb-back-btn"
+            title="返回上一级"
+            onClick={handleNavigateBack}
+          >
+            <ArrowLeft size={12} />
+          </button>
+          <div className="breadcrumb-trail">
+            <button
+              className="breadcrumb-crumb"
+              title="返回分区根目录"
+              onClick={() => handleNavigateCrumb(-1)}
+            >
+              {activeTab?.title ?? "根目录"}
+            </button>
+            {currentStack.map((crumb, idx) => {
+              const isLast = idx === currentStack.length - 1;
+              return (
+                <React.Fragment key={crumb.path}>
+                  <ChevronRight size={11} className="breadcrumb-sep" />
+                  <button
+                    className={`breadcrumb-crumb ${isLast ? "current" : ""}`}
+                    title={crumb.path}
+                    onClick={() => !isLast && handleNavigateCrumb(idx)}
+                  >
+                    {crumb.name}
+                  </button>
+                </React.Fragment>
+              );
+            })}
+          </div>
+          <button
+            className="breadcrumb-open-btn"
+            title="在资源管理器中打开此文件夹"
+            onClick={() => onOpenItem(currentBrowseFolder.path)}
+          >
+            <ExternalLink size={12} />
+          </button>
+        </div>
+      )}
+
       {/* Inline Search Bar */}
       {!fence.collapsed && showSearch && (
         <div className="fence-search-bar">
@@ -474,10 +891,23 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       {/* Body: Grid or List View */}
       {!fence.collapsed && (
         <>
-          <div className="fence-body">
-            {activeItems.length === 0 ? (
+          <div
+            className="fence-body"
+            onClick={() => {
+              if (!renamingPath) {
+                onSelectItem(fence.id, null);
+              }
+            }}
+          >
+            {browseLoading ? (
+              <div className="fence-empty">正在读取文件夹...</div>
+            ) : activeItems.length === 0 ? (
               <div className="fence-empty">
-                {searchQuery ? "未找到匹配文件" : "可将文件直接拖入此分区"}
+                {searchQuery
+                  ? "未找到匹配文件"
+                  : isBrowsingSubfolder
+                  ? "此文件夹为空"
+                  : "可将文件直接拖入此分区"}
               </div>
             ) : viewMode === "grid" ? (
               <div className="items-grid">
@@ -485,35 +915,62 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                   const isDraggingSelf = draggingItemPath === item.path;
                   const isDropTarget =
                     hoverTargetItemPath === item.path && !isDraggingSelf;
+                  const isSelected = selectedItemPath === item.path;
+                  const isRenaming = renamingPath === item.path;
                   return (
                     <div
                       key={item.path}
                       className={`desktop-item ${
-                        isDropTarget ? "item-drag-over" : ""
-                      } ${isDraggingSelf ? "item-dragging" : ""}`}
-                      data-item-path={item.path}
-                      data-item-fence-id={fence.id}
-                      data-item-tab-id={activeTab?.id}
+                        isSelected ? "selected" : ""
+                      } ${isDropTarget ? "item-drag-over" : ""} ${
+                        isDraggingSelf ? "item-dragging" : ""
+                      }`}
+                      data-item-path={
+                        !isBrowsingSubfolder ? item.path : undefined
+                      }
+                      data-item-fence-id={
+                        !isBrowsingSubfolder ? fence.id : undefined
+                      }
+                      data-item-tab-id={
+                        !isBrowsingSubfolder ? activeTab?.id : undefined
+                      }
                       onMouseDown={(e) => {
-                        if (e.button !== 0 || !activeTab || activeTab.mapped_path) {
+                        pointerDownPosRef.current = {
+                          x: e.clientX,
+                          y: e.clientY,
+                        };
+                        if (
+                          e.button !== 0 ||
+                          isRenaming ||
+                          !activeTab ||
+                          activeTab.mapped_path ||
+                          isBrowsingSubfolder
+                        ) {
                           return;
                         }
                         onStartPointerDrag(e, item, fence.id, activeTab.id);
                       }}
-                      onDoubleClick={() => onOpenItem(item.path)}
+                      onClick={(e) => handleItemClick(e, item)}
+                      onDoubleClick={(e) => handleItemDoubleClick(e, item)}
                       onContextMenu={(e) => {
                         if (!activeTab) return;
                         e.preventDefault();
                         e.stopPropagation();
+                        onSelectItem(fence.id, item.path);
                         onContextMenuItem(
                           e.clientX,
                           e.clientY,
                           item,
                           fence.id,
-                          activeTab
+                          activeTab,
+                          isBrowsingSubfolder
                         );
                       }}
-                      title={item.path}
+                      title={
+                        item.is_dir
+                          ? `${item.path}\n双击在分区内打开文件夹`
+                          : item.path
+                      }
                     >
                       <div className="item-icon">
                         {item.icon_base64 ? (
@@ -523,12 +980,48 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                             draggable={false}
                           />
                         ) : item.is_dir ? (
-                          <FolderIcon size={Math.round(safeIconSize * 0.9)} color="#fbbf24" />
+                          <FolderIcon
+                            size={Math.round(safeIconSize * 0.9)}
+                            color="#fbbf24"
+                          />
                         ) : (
-                          <FileIcon size={Math.round(safeIconSize * 0.9)} color="#94a3b8" />
+                          <FileIcon
+                            size={Math.round(safeIconSize * 0.9)}
+                            color="#94a3b8"
+                          />
                         )}
                       </div>
-                      <div className="item-name">{item.name}</div>
+                      {isRenaming ? (
+                        <textarea
+                          ref={(el) => {
+                            renameInputRef.current = el;
+                          }}
+                          rows={1}
+                          className="item-rename-input"
+                          value={renameValue}
+                          onChange={(e) => {
+                            setRenameValue(e.target.value);
+                            e.currentTarget.style.height = "auto";
+                            e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`;
+                          }}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          onBlur={() => commitItemRename(item)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              commitItemRename(item);
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              cancelRename();
+                            }
+                          }}
+                        />
+                      ) : (
+                        <div className="item-name">{item.name}</div>
+                      )}
                     </div>
                   );
                 })}
@@ -539,35 +1032,62 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                   const isDraggingSelf = draggingItemPath === item.path;
                   const isDropTarget =
                     hoverTargetItemPath === item.path && !isDraggingSelf;
+                  const isSelected = selectedItemPath === item.path;
+                  const isRenaming = renamingPath === item.path;
                   return (
                     <div
                       key={item.path}
                       className={`desktop-list-item ${
-                        isDropTarget ? "list-item-drag-over" : ""
-                      } ${isDraggingSelf ? "item-dragging" : ""}`}
-                      data-item-path={item.path}
-                      data-item-fence-id={fence.id}
-                      data-item-tab-id={activeTab?.id}
+                        isSelected ? "selected" : ""
+                      } ${isDropTarget ? "list-item-drag-over" : ""} ${
+                        isDraggingSelf ? "item-dragging" : ""
+                      }`}
+                      data-item-path={
+                        !isBrowsingSubfolder ? item.path : undefined
+                      }
+                      data-item-fence-id={
+                        !isBrowsingSubfolder ? fence.id : undefined
+                      }
+                      data-item-tab-id={
+                        !isBrowsingSubfolder ? activeTab?.id : undefined
+                      }
                       onMouseDown={(e) => {
-                        if (e.button !== 0 || !activeTab || activeTab.mapped_path) {
+                        pointerDownPosRef.current = {
+                          x: e.clientX,
+                          y: e.clientY,
+                        };
+                        if (
+                          e.button !== 0 ||
+                          isRenaming ||
+                          !activeTab ||
+                          activeTab.mapped_path ||
+                          isBrowsingSubfolder
+                        ) {
                           return;
                         }
                         onStartPointerDrag(e, item, fence.id, activeTab.id);
                       }}
-                      onDoubleClick={() => onOpenItem(item.path)}
+                      onClick={(e) => handleItemClick(e, item)}
+                      onDoubleClick={(e) => handleItemDoubleClick(e, item)}
                       onContextMenu={(e) => {
                         if (!activeTab) return;
                         e.preventDefault();
                         e.stopPropagation();
+                        onSelectItem(fence.id, item.path);
                         onContextMenuItem(
                           e.clientX,
                           e.clientY,
                           item,
                           fence.id,
-                          activeTab
+                          activeTab,
+                          isBrowsingSubfolder
                         );
                       }}
-                      title={item.path}
+                      title={
+                        item.is_dir
+                          ? `${item.path}\n双击在分区内打开文件夹`
+                          : item.path
+                      }
                     >
                       <div className="list-item-icon">
                         {item.icon_base64 ? (
@@ -582,7 +1102,32 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                           <FileIcon size={16} color="#94a3b8" />
                         )}
                       </div>
-                      <div className="list-item-name">{item.name}</div>
+                      {isRenaming ? (
+                        <input
+                          ref={(el) => {
+                            renameInputRef.current = el;
+                          }}
+                          className="list-item-rename-input"
+                          value={renameValue}
+                          onChange={(e) => setRenameValue(e.target.value)}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          onBlur={() => commitItemRename(item)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              commitItemRename(item);
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              cancelRename();
+                            }
+                          }}
+                        />
+                      ) : (
+                        <div className="list-item-name">{item.name}</div>
+                      )}
                     </div>
                   );
                 })}
@@ -591,36 +1136,46 @@ export const FenceCard: React.FC<FenceCardProps> = ({
           </div>
 
           {/* Subtle Bottom Footer Bar */}
-          <div className="fence-footer">
-            <div className="fence-footer-left">
-              {sizeToast !== null && (
-                <span className="icon-size-toast">图标 {sizeToast}px</span>
+          {(!hideControls || statusToast !== null) && (
+            <div className="fence-footer">
+              <div className="fence-footer-left">
+                {statusToast !== null && (
+                  <span className="icon-size-toast">{statusToast}</span>
+                )}
+              </div>
+              {!hideControls && (
+                <div className="fence-footer-right">
+                  {activeTab && !activeTab.mapped_path && !isBrowsingSubfolder && (
+                    <button
+                      className="footer-icon-btn"
+                      title="按名称排序"
+                      onClick={handleSortActiveTab}
+                    >
+                      <ArrowUpDown size={13} />
+                    </button>
+                  )}
+                  <button
+                    className="footer-icon-btn"
+                    title={
+                      viewMode === "grid" ? "切换为列表视图" : "切换为图标网格视图"
+                    }
+                    onClick={() =>
+                      onUpdate({
+                        ...fence,
+                        view_mode: viewMode === "grid" ? "list" : "grid",
+                      })
+                    }
+                  >
+                    {viewMode === "grid" ? (
+                      <List size={14} />
+                    ) : (
+                      <LayoutGrid size={13} />
+                    )}
+                  </button>
+                </div>
               )}
             </div>
-            <div className="fence-footer-right">
-              {activeTab && !activeTab.mapped_path && (
-                <button
-                  className="footer-icon-btn"
-                  title="按名称排序"
-                  onClick={handleSortActiveTab}
-                >
-                  <ArrowUpDown size={13} />
-                </button>
-              )}
-              <button
-                className="footer-icon-btn"
-                title={viewMode === "grid" ? "切换为列表视图" : "切换为图标网格视图"}
-                onClick={() =>
-                  onUpdate({
-                    ...fence,
-                    view_mode: viewMode === "grid" ? "list" : "grid",
-                  })
-                }
-              >
-                {viewMode === "grid" ? <List size={14} /> : <LayoutGrid size={13} />}
-              </button>
-            </div>
-          </div>
+          )}
 
           {!locked && (
             <>

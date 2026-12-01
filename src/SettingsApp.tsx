@@ -4,13 +4,17 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
+  Check,
   Download,
   ExternalLink,
   FolderPlus,
   LayoutGrid,
+  Monitor,
+  Moon,
   Plus,
   RefreshCw,
   Settings,
+  Sun,
   Trash2,
 } from "lucide-react";
 import appIcon from "./assets/app-icon.png";
@@ -18,10 +22,13 @@ import {
   AppConfig,
   Fence,
   FenceTab,
+  ThemeMode,
   UpdateInfo,
   UpdateProgress,
 } from "./types";
 import { computeNewFencePosition } from "./utils/snap";
+import { useResolvedTheme } from "./utils/systemTheme";
+import { FENCE_THEMES, getSelectedThemeId } from "./utils/themes";
 
 type NavKey = "fences" | "settings";
 
@@ -54,6 +61,16 @@ export const SettingsApp: React.FC = () => {
     null
   );
   const [updateError, setUpdateError] = useState<string | null>(null);
+
+  const themeMode: ThemeMode = config?.theme_mode ?? "system";
+  const resolvedTheme = useResolvedTheme(themeMode);
+
+  useEffect(() => {
+    document.body.classList.toggle("settings-light", resolvedTheme === "light");
+    return () => {
+      document.body.classList.remove("settings-light");
+    };
+  }, [resolvedTheme]);
 
   const persistConfig = useCallback((next: AppConfig) => {
     setConfig(next);
@@ -314,6 +331,24 @@ export const SettingsApp: React.FC = () => {
     persistConfig({ ...config, hide_native_icons: hide });
   };
 
+  const handleUpdateFenceTheme = (fenceId: string, themeId: string) => {
+    persistConfig({
+      ...config,
+      fences: config.fences.map((f) =>
+        f.id === fenceId ? { ...f, theme: themeId } : f
+      ),
+    });
+  };
+
+  const handleResetFenceIconSize = (fenceId: string) => {
+    persistConfig({
+      ...config,
+      fences: config.fences.map((f) =>
+        f.id === fenceId ? { ...f, icon_size: null } : f
+      ),
+    });
+  };
+
   const handleClearAllFences = async () => {
     setShowClearConfirm(false);
     try {
@@ -334,7 +369,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.1.2</div>
+            <div className="brand-sub">控制中心 v1.2.0</div>
           </div>
         </div>
 
@@ -399,12 +434,23 @@ export const SettingsApp: React.FC = () => {
               </div>
             ) : (
               <div className="fence-manage-list">
-                {config.fences.map((fence, idx) => (
+                {config.fences.map((fence, idx) => {
+                  const selectedThemeId = getSelectedThemeId(fence.theme);
+                  return (
                   <div key={fence.id} className="fence-manage-card">
                     <div className="fence-manage-top">
                       <div className="fence-manage-title">
                         <strong>分区 #{idx + 1}</strong>
                         <span className="badge">{fence.tabs.length} 个标签页</span>
+                        {fence.icon_size != null && (
+                          <button
+                            className="badge badge-clickable"
+                            title="点击恢复跟随全局默认图标大小"
+                            onClick={() => handleResetFenceIconSize(fence.id)}
+                          >
+                            独立图标 {fence.icon_size}px ×
+                          </button>
+                        )}
                       </div>
                       <div className="fence-manage-btns">
                         <button
@@ -445,8 +491,33 @@ export const SettingsApp: React.FC = () => {
                         </div>
                       ))}
                     </div>
+
+                    <div className="fence-theme-row">
+                      <span className="fence-theme-label">主题配色：</span>
+                      <div className="fence-theme-swatches">
+                        {FENCE_THEMES.map((t) => {
+                          const isSelected = t.id === selectedThemeId;
+                          return (
+                            <button
+                              key={t.id}
+                              className={`theme-swatch small ${
+                                isSelected ? "active" : ""
+                              } ${t.isLight ? "light-swatch" : ""} ${
+                                t.id === "auto" ? "auto-swatch" : ""
+                              }`}
+                              style={{ background: t.swatch }}
+                              title={t.name}
+                              onClick={() => handleUpdateFenceTheme(fence.id, t.id)}
+                            >
+                              {isSelected && <Check size={10} strokeWidth={3} />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -509,9 +580,40 @@ export const SettingsApp: React.FC = () => {
             <div className="setting-group-card">
               <div className="setting-row">
                 <div className="setting-info">
-                  <div className="setting-title">分区图标大小</div>
+                  <div className="setting-title">外观主题</div>
                   <div className="setting-desc">
-                    调节分区内图标的显示尺寸（也可在任意分区内按住 Ctrl + 鼠标滚轮直接缩放）
+                    控制设置中心及未单独配色的桌面分区，默认跟随系统浅色 / 深色模式自动切换
+                  </div>
+                </div>
+                <div className="theme-mode-segmented">
+                  {(
+                    [
+                      { id: "system", label: "跟随系统", icon: Monitor },
+                      { id: "light", label: "浅色", icon: Sun },
+                      { id: "dark", label: "深色", icon: Moon },
+                    ] as const
+                  ).map(({ id, label, icon: Icon }) => (
+                    <button
+                      key={id}
+                      className={`theme-mode-btn ${
+                        themeMode === id ? "active" : ""
+                      }`}
+                      onClick={() =>
+                        persistConfig({ ...config, theme_mode: id })
+                      }
+                    >
+                      <Icon size={13} />
+                      <span>{label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-title">默认分区图标大小</div>
+                  <div className="setting-desc">
+                    调节未单独设置分区的默认图标尺寸（在任意分区内按住 Ctrl + 鼠标滚轮可单独缩放该分区图标）
                   </div>
                 </div>
                 <div className="opacity-control">
@@ -563,6 +665,21 @@ export const SettingsApp: React.FC = () => {
 
               <div className="setting-row">
                 <div className="setting-info">
+                  <div className="setting-title">隐藏分区控制按钮（纯净模式）</div>
+                  <div className="setting-desc">
+                    隐藏分区左上角折叠/锁定按钮、右上角工具栏及右下角排序与视图切换按钮，让桌面更简洁
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={Boolean(config.hide_fence_controls)}
+                  onChange={(checked) =>
+                    persistConfig({ ...config, hide_fence_controls: checked })
+                  }
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
                   <div className="setting-title">隐藏所有桌面分区（隐私模式）</div>
                   <div className="setting-desc">
                     临时隐藏桌面上的所有分区卡片，随时可在此恢复
@@ -610,7 +727,7 @@ export const SettingsApp: React.FC = () => {
               <div className="setting-row">
                 <div className="setting-info">
                   <div className="setting-title">
-                    当前版本 v{updateInfo?.current_version ?? "1.1.2"}
+                    当前版本 v{updateInfo?.current_version ?? "1.2.0"}
                     {updateInfo?.has_update && (
                       <span className="update-new-badge">
                         新版本 v{updateInfo.latest_version}

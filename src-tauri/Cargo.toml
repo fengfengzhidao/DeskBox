@@ -1,6 +1,6 @@
 [package]
 name = "deskbox"
-version = "1.1.2"
+version = "1.2.0"
 description = "DeskBox - Lightweight Windows & macOS Desktop Fences & Organizer built with Rust + Tauri 2"
 authors = ["fengfengzhidao"]
 edition = "2021"

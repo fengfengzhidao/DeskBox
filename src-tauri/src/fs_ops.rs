@@ -941,6 +941,66 @@ pub fn delete_to_recycle_bin(raw_path: &str) -> Result<(), String> {
     }
 }
 
+pub fn rename_item(raw_path: &str, new_name: &str) -> Result<String, String> {
+    let old_path = PathBuf::from(raw_path);
+    if !old_path.exists() {
+        return Err("原文件或文件夹不存在".to_string());
+    }
+
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("名称不能为空".to_string());
+    }
+
+    const INVALID_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+    if trimmed.chars().any(|c| INVALID_CHARS.contains(&c)) {
+        return Err("名称不能包含 \\ / : * ? \" < > | 等非法字符".to_string());
+    }
+
+    let parent = old_path
+        .parent()
+        .ok_or_else(|| "无法确定所在目录".to_string())?;
+
+    let is_dir = old_path.is_dir();
+    let old_ext = if is_dir {
+        String::new()
+    } else {
+        old_path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+
+    // Preserve .lnk / .url extension automatically since display names hide shortcut extensions
+    let final_name = if !is_dir && (old_ext == "lnk" || old_ext == "url") {
+        let suffix = format!(".{}", old_ext);
+        if trimmed.to_lowercase().ends_with(&suffix) {
+            trimmed.to_string()
+        } else {
+            format!("{}{}", trimmed, suffix)
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let new_path = parent.join(&final_name);
+    let old_str = old_path.to_string_lossy().to_string();
+    let new_str = new_path.to_string_lossy().to_string();
+
+    if old_str == new_str {
+        return Ok(new_str);
+    }
+
+    let is_case_only_rename = old_str.eq_ignore_ascii_case(&new_str);
+    if new_path.exists() && !is_case_only_rename {
+        return Err(format!("同目录下已存在名为“{}”的项目", final_name));
+    }
+
+    fs::rename(&old_path, &new_path).map_err(|e| format!("重命名失败: {}", e))?;
+
+    Ok(new_str)
+}
+
 pub fn reveal_in_explorer(raw_path: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -1062,6 +1122,43 @@ mod tests {
         assert!(desktop.join("MyProject").join("readme.md").exists());
         assert!(desktop.join("report.txt").exists());
         assert!(desktop.join("report (1).txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_rename_item_validation_and_shortcut_ext() {
+        let base = std::env::temp_dir().join(format!(
+            "desktop_fences_rename_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        // Regular file rename
+        let file = base.join("notes.txt");
+        fs::write(&file, b"abc").unwrap();
+        let renamed = rename_item(&file.to_string_lossy(), "summary.txt").unwrap();
+        assert_eq!(PathBuf::from(&renamed), base.join("summary.txt"));
+        assert!(base.join("summary.txt").exists());
+
+        // Shortcut preserves .lnk extension automatically
+        let lnk = base.join("WeChat.lnk");
+        fs::write(&lnk, b"fake lnk").unwrap();
+        let renamed_lnk = rename_item(&lnk.to_string_lossy(), "微信").unwrap();
+        assert_eq!(PathBuf::from(&renamed_lnk), base.join("微信.lnk"));
+        assert!(base.join("微信.lnk").exists());
+
+        // Invalid characters rejected
+        assert!(rename_item(&renamed, "bad/name.txt").is_err());
+        assert!(rename_item(&renamed, "   ").is_err());
+
+        // Duplicate name rejected
+        let another = base.join("other.txt");
+        fs::write(&another, b"def").unwrap();
+        assert!(rename_item(&renamed, "other.txt").is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

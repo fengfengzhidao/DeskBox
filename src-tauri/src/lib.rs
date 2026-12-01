@@ -69,6 +69,11 @@ fn delete_file_to_recycle_bin(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn rename_item(path: String, new_name: String) -> Result<String, String> {
+    fs_ops::rename_item(&path, &new_name)
+}
+
+#[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
     fs_ops::reveal_in_explorer(&path)
 }
@@ -113,6 +118,17 @@ fn load_app_config(app: AppHandle) -> AppConfig {
     rules::load_config(&app)
 }
 
+fn apply_settings_window_theme(app: &AppHandle, theme_mode: &str) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let theme = match theme_mode {
+            "light" => Some(tauri::Theme::Light),
+            "dark" => Some(tauri::Theme::Dark),
+            _ => None,
+        };
+        let _ = win.set_theme(theme);
+    }
+}
+
 #[tauri::command]
 fn save_app_config(
     app: AppHandle,
@@ -122,6 +138,7 @@ fn save_app_config(
     rules::save_config(&app, &config)?;
     desktop_layer::set_overlay_always_on_bottom(&app, &hit_state, config.always_on_bottom);
     desktop_layer::set_double_click_hide_enabled(config.double_click_hide_desktop);
+    apply_settings_window_theme(&app, &config.theme_mode);
     let _ = app.emit("config-updated", &config);
     Ok(())
 }
@@ -200,6 +217,7 @@ pub fn run() {
         .setup(|app| {
             let app_handle = app.handle().clone();
             let config = rules::load_config(&app_handle);
+            apply_settings_window_theme(&app_handle, &config.theme_mode);
 
             // Collect mapped folder paths across all fence tabs
             let mapped_dirs: Vec<PathBuf> = config
@@ -307,6 +325,7 @@ pub fn run() {
             restore_to_desktop,
             restore_all_vault_files,
             delete_file_to_recycle_bin,
+            rename_item,
             reveal_in_explorer,
             path_exists,
             show_native_context_menu,

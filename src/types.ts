@@ -27,6 +27,8 @@ export interface Fence {
   active_tab_id: string;
   view_mode?: "grid" | "list";
   locked?: boolean;
+  icon_size?: number | null;
+  theme?: string | null;
 }
 
 export interface OrganizeRule {
@@ -37,6 +39,8 @@ export interface OrganizeRule {
   pattern: string;
   enabled: boolean;
 }
+
+export type ThemeMode = "system" | "light" | "dark";
 
 export interface AppConfig {
   schema_version: number;
@@ -51,6 +55,8 @@ export interface AppConfig {
   show_shortcut_arrow?: boolean;
   double_click_hide_desktop?: boolean;
   icon_size?: number;
+  hide_fence_controls?: boolean;
+  theme_mode?: ThemeMode;
 }
 
 export interface HitRect {
