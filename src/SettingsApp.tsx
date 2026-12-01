@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import appIcon from "./assets/app-icon.png";
 import { AppConfig, Fence, FenceTab } from "./types";
+import { computeNewFencePosition } from "./utils/snap";
 
 type NavKey = "fences" | "settings";
 
@@ -62,25 +63,50 @@ export const SettingsApp: React.FC = () => {
     return <div className="settings-loading">正在加载配置...</div>;
   }
 
-  const getTopRightSpawnPos = (width: number, existingCount: number) => {
-    const screenW = window.screen.availWidth || 1920;
-    const x = Math.max(16, screenW - width - 16 - (existingCount % 3) * 24);
-    const y = 16 + (existingCount % 4) * 32;
-    return { x, y };
+  const getTopRightSpawnPos = async (
+    width: number,
+    height: number,
+    existingCount: number
+  ) => {
+    let viewportW = window.screen.availWidth || 1280;
+    let viewportH = window.screen.availHeight || 720;
+    try {
+      const bounds = await invoke<{ width: number; height: number }>(
+        "get_overlay_bounds"
+      );
+      if (bounds.width > 0 && bounds.height > 0) {
+        viewportW = bounds.width;
+        viewportH = bounds.height;
+      }
+    } catch {
+      // fallback to screen avail dimensions
+    }
+    return computeNewFencePosition(
+      width,
+      height,
+      existingCount,
+      viewportW,
+      viewportH
+    );
   };
 
-  const handleCreateFence = () => {
+  const handleCreateFence = async () => {
     const idx = config.fences.length + 1;
     const title = newFenceTitle.trim() || `分区 ${idx}`;
     const tabId = `tab-${Date.now()}`;
     const width = 340;
-    const { x, y } = getTopRightSpawnPos(width, config.fences.length);
+    const height = 280;
+    const { x, y } = await getTopRightSpawnPos(
+      width,
+      height,
+      config.fences.length
+    );
     const newFence: Fence = {
       id: `fence-${Date.now()}`,
       x,
       y,
       width,
-      height: 280,
+      height,
       collapsed: false,
       color: "rgba(10, 14, 22, 0.72)",
       tabs: [
@@ -136,13 +162,18 @@ export const SettingsApp: React.FC = () => {
         selected.split(/[\\/]/).filter(Boolean).pop() || selected;
       const tabId = `tab-${Date.now()}`;
       const width = 340;
-      const { x, y } = getTopRightSpawnPos(width, config.fences.length);
+      const height = 280;
+      const { x, y } = await getTopRightSpawnPos(
+        width,
+        height,
+        config.fences.length
+      );
       const newFence: Fence = {
         id: `fence-map-${Date.now()}`,
         x,
         y,
         width,
-        height: 280,
+        height,
         collapsed: false,
         color: "rgba(10, 14, 22, 0.72)",
         tabs: [
@@ -241,7 +272,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.0.0</div>
+            <div className="brand-sub">控制中心 v1.0.1</div>
           </div>
         </div>
 

@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -8,6 +8,12 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 pub struct HitRect {
     pub x: f64,
     pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlayBounds {
     pub width: f64,
     pub height: f64,
 }
@@ -67,6 +73,9 @@ mod win32_impl {
             let height = (work_area.bottom - work_area.top).max(600);
             let z_order = if always_on_bottom { HWND_BOTTOM } else { HWND_TOP };
 
+            let _ = window.set_position(tauri::PhysicalPosition::new(work_area.left, work_area.top));
+            let _ = window.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
+
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
                 hwnd,
@@ -78,6 +87,26 @@ mod win32_impl {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
+    }
+
+    pub fn get_work_area_logical(window: &WebviewWindow) -> Option<OverlayBounds> {
+        unsafe {
+            let mut work_area = RECT::default();
+            if SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work_area as *mut _ as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+            {
+                let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                let width = ((work_area.right - work_area.left).max(800) as f64) / scale;
+                let height = ((work_area.bottom - work_area.top).max(600) as f64) / scale;
+                return Some(OverlayBounds { width, height });
+            }
+        }
+        None
     }
 
     pub fn set_window_bottom(window: &WebviewWindow, bottom: bool) {
@@ -377,5 +406,27 @@ pub fn restore_overlay(app: &AppHandle, bottom: bool) {
         #[cfg(windows)]
         win32_impl::setup_desktop_overlay(&window, bottom);
         let _ = window.show();
+    }
+}
+
+pub fn get_overlay_bounds(app: &AppHandle) -> OverlayBounds {
+    if let Some(window) = app.get_webview_window("main") {
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+        if let Ok(size) = window.inner_size() {
+            if size.width > 0 && size.height > 0 {
+                return OverlayBounds {
+                    width: size.width as f64 / scale,
+                    height: size.height as f64 / scale,
+                };
+            }
+        }
+        #[cfg(windows)]
+        if let Some(bounds) = win32_impl::get_work_area_logical(&window) {
+            return bounds;
+        }
+    }
+    OverlayBounds {
+        width: 1280.0,
+        height: 720.0,
     }
 }

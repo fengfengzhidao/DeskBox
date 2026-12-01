@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { FenceCard } from "./components/FenceCard";
 import { AppConfig, DesktopItem, Fence, FenceTab, HitRect } from "./types";
+import { clampFenceToViewport, computeNewFencePosition } from "./utils/snap";
 
 interface ContextMenuState {
   x: number;
@@ -54,6 +55,13 @@ export const App: React.FC = () => {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [fenceMenu, setFenceMenu] = useState<FenceMenuState | null>(null);
   const [pointerDrag, setPointerDrag] = useState<PointerDragState | null>(null);
+  const [viewportSize, setViewportSize] = useState<{
+    width: number;
+    height: number;
+  }>(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
 
   const configRef = useRef<AppConfig | null>(null);
   configRef.current = config;
@@ -354,13 +362,47 @@ export const App: React.FC = () => {
     };
   }, [persistConfig, refreshAllFiles]);
 
+  // Track overlay viewport size changes (e.g. DPI or resolution change)
+  useEffect(() => {
+    const handleResize = () => {
+      setViewportSize({
+        width: window.innerWidth,
+        height: window.innerHeight,
+      });
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
+
+  // Ensure every fence stays within the visible overlay viewport
+  const visibleFences = useMemo(() => {
+    if (!config) return [];
+    return config.fences.map((f) =>
+      clampFenceToViewport(f, viewportSize.width, viewportSize.height)
+    );
+  }, [config, viewportSize]);
+
+  // Persist clamped positions back when out-of-bounds fences are detected
+  useEffect(() => {
+    if (!config || viewportSize.width < 320 || viewportSize.height < 240) {
+      return;
+    }
+    const changed = config.fences.some(
+      (f, idx) =>
+        f.x !== visibleFences[idx]?.x || f.y !== visibleFences[idx]?.y
+    );
+    if (changed) {
+      persistConfig({ ...config, fences: visibleFences });
+    }
+  }, [config, visibleFences, viewportSize, persistConfig]);
+
   // Sync clickable hit-test regions to Rust
   useEffect(() => {
     if (!config) return;
     const rects: HitRect[] = [];
 
     if (!config.fences_hidden) {
-      for (const f of config.fences) {
+      for (const f of visibleFences) {
         rects.push({
           x: f.x,
           y: f.y,
@@ -371,7 +413,7 @@ export const App: React.FC = () => {
     }
 
     invoke("update_hit_rects", { rects }).catch(console.error);
-  }, [config]);
+  }, [config, visibleFences]);
 
   const itemMap = useMemo(() => {
     const map = new Map<string, DesktopItem>();
@@ -558,16 +600,21 @@ export const App: React.FC = () => {
     const idx = latestCfg.fences.length + 1;
     const tabId = `tab-${Date.now()}`;
     const width = 340;
-    const screenW = window.innerWidth || window.screen.availWidth || 1920;
-    const x = Math.max(16, screenW - width - 16 - ((idx - 1) % 3) * 24);
-    const y = 16 + ((idx - 1) % 4) * 32;
+    const height = 280;
+    const { x, y } = computeNewFencePosition(
+      width,
+      height,
+      latestCfg.fences.length,
+      window.innerWidth || viewportSize.width,
+      window.innerHeight || viewportSize.height
+    );
 
     const newFence: Fence = {
       id: `fence-${Date.now()}`,
       x,
       y,
       width,
-      height: 280,
+      height,
       collapsed: false,
       color: "rgba(10, 14, 22, 0.72)",
       tabs: [
@@ -756,7 +803,7 @@ export const App: React.FC = () => {
       onContextMenu={(e) => e.preventDefault()}
     >
       {!config.fences_hidden &&
-        config.fences.map((fence) => {
+        visibleFences.map((fence) => {
           const itemsByTab: Record<string, DesktopItem[]> = {};
           for (const tab of fence.tabs) {
             itemsByTab[tab.id] = tab.mapped_path
@@ -770,7 +817,7 @@ export const App: React.FC = () => {
             <FenceCard
               key={fence.id}
               fence={fence}
-              otherFences={config.fences.filter((f) => f.id !== fence.id)}
+              otherFences={visibleFences.filter((f) => f.id !== fence.id)}
               opacity={config.fence_opacity ?? 0.72}
               isExternalDragOver={externalHoverFenceId === fence.id}
               draggingItemPath={pointerDrag?.item.path ?? null}

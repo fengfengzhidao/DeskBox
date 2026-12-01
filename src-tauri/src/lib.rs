@@ -3,7 +3,7 @@ mod fs_ops;
 mod rules;
 mod shell_menu;
 
-use desktop_layer::{HitRect, HitTestState};
+use desktop_layer::{HitRect, HitTestState, OverlayBounds};
 use fs_ops::{DesktopItem, FsWatcherState};
 use rules::AppConfig;
 use std::path::PathBuf;
@@ -164,6 +164,11 @@ fn toggle_native_icons(visible: bool) -> Result<(), String> {
     desktop_layer::set_native_icons_visible(visible)
 }
 
+#[tauri::command]
+fn get_overlay_bounds(app: AppHandle) -> OverlayBounds {
+    desktop_layer::get_overlay_bounds(&app)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -292,6 +297,7 @@ pub fn run() {
             set_modal_open,
             set_click_through_enabled,
             toggle_native_icons,
+            get_overlay_bounds,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

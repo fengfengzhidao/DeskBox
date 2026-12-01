@@ -6,6 +6,49 @@ const FENCE_GAP = 8;
 
 export type ResizeDir = "t" | "b" | "l" | "r" | "tl" | "tr" | "bl" | "br";
 
+export function computeNewFencePosition(
+  width: number,
+  height: number,
+  existingCount: number,
+  viewportWidth: number,
+  viewportHeight: number
+): { x: number; y: number } {
+  const safeW = viewportWidth > 0 ? viewportWidth : 1280;
+  const safeH = viewportHeight > 0 ? viewportHeight : 720;
+  const maxX = Math.max(0, safeW - width);
+  const maxY = Math.max(0, safeH - height);
+  const rawX = safeW - width - 16 - (existingCount % 3) * 24;
+  const rawY = 16 + (existingCount % 4) * 32;
+  return {
+    x: Math.round(Math.max(0, Math.min(maxX, rawX))),
+    y: Math.round(Math.max(0, Math.min(maxY, rawY))),
+  };
+}
+
+export function clampFenceToViewport(
+  fence: Fence,
+  viewportWidth: number,
+  viewportHeight: number
+): Fence {
+  if (viewportWidth <= 0 || viewportHeight <= 0) {
+    return fence;
+  }
+  const effectiveH = fence.collapsed ? 40 : fence.height;
+  const maxX = Math.max(0, viewportWidth - fence.width);
+  const maxY = Math.max(0, viewportHeight - effectiveH);
+  const clampedX = Math.round(Math.max(0, Math.min(maxX, fence.x)));
+  const clampedY = Math.round(Math.max(0, Math.min(maxY, fence.y)));
+
+  if (clampedX === fence.x && clampedY === fence.y) {
+    return fence;
+  }
+  return {
+    ...fence,
+    x: clampedX,
+    y: clampedY,
+  };
+}
+
 export function snapFencePosition(
   rawX: number,
   rawY: number,
