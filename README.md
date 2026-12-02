@@ -65,7 +65,7 @@ npm install
 npm run tauri dev
 
 # 若本机已安装并运行正式版 DeskBox（Windows），推荐使用一键切换调试命令：
-# 自动备份配置 → 暂退正式版 → 启动开发版 → Ctrl+C 结束调试后自动恢复正式版
+# 自动备份配置 → 暂退正式版 → 启动开发版 → Ctrl+C 或关闭终端后自动恢复正式版
 npm run dev:local
 ```
 

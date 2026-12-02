@@ -430,7 +430,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.3.7</div>
+            <div className="brand-sub">控制中心 v1.3.8</div>
           </div>
         </div>
 
@@ -798,7 +798,7 @@ export const SettingsApp: React.FC = () => {
               <div className="setting-row">
                 <div className="setting-info">
                   <div className="setting-title">
-                    当前版本 v{updateInfo?.current_version ?? "1.3.7"}
+                    当前版本 v{updateInfo?.current_version ?? "1.3.8"}
                     {updateInfo?.has_update && (
                       <span className="update-new-badge">
                         新版本 v{updateInfo.latest_version}
