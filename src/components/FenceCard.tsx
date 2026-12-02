@@ -22,8 +22,21 @@ import {
   Unlock,
   X,
 } from "lucide-react";
-import { DesktopItem, Fence, FenceTab, SortBy, SortOrder } from "../types";
-import { ResizeDir, snapFencePosition, snapFenceResize } from "../utils/snap";
+import {
+  DesktopItem,
+  Fence,
+  FenceTab,
+  MonitorBounds,
+  SortBy,
+  SortOrder,
+} from "../types";
+import {
+  getFenceRenderScale,
+  getMonitorScaleAtPoint,
+  ResizeDir,
+  snapFencePosition,
+  snapFenceResize,
+} from "../utils/snap";
 import { getSortLabel, SORT_OPTIONS, sortDesktopItems } from "../utils/sort";
 import { ResolvedTheme } from "../utils/systemTheme";
 import {
@@ -41,6 +54,10 @@ interface BrowseCrumb {
 interface FenceCardProps {
   fence: Fence;
   otherFences: Fence[];
+  originX?: number;
+  originY?: number;
+  monitors?: MonitorBounds[];
+  windowScale?: number;
   opacity: number;
   iconSize: number;
   hideControls?: boolean;
@@ -103,6 +120,10 @@ interface FenceCardProps {
 export const FenceCard: React.FC<FenceCardProps> = ({
   fence,
   otherFences,
+  originX = 0,
+  originY = 0,
+  monitors,
+  windowScale = 1,
   opacity,
   iconSize,
   hideControls = false,
@@ -551,8 +572,10 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     const startClientX = e.clientX;
     const startClientY = e.clientY;
     const bodyRect = bodyEl.getBoundingClientRect();
-    const startRelX = startClientX - bodyRect.left + bodyEl.scrollLeft;
-    const startRelY = startClientY - bodyRect.top + bodyEl.scrollTop;
+    const startRelX =
+      (startClientX - bodyRect.left) / renderScale + bodyEl.scrollLeft;
+    const startRelY =
+      (startClientY - bodyRect.top) / renderScale + bodyEl.scrollTop;
     const additive = e.ctrlKey || e.metaKey;
     const baseSelection = additive ? [...selectedPaths] : [];
     let activeMarquee = false;
@@ -566,8 +589,10 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       activeMarquee = true;
 
       const curRect = bodyEl.getBoundingClientRect();
-      const curRelX = ev.clientX - curRect.left + bodyEl.scrollLeft;
-      const curRelY = ev.clientY - curRect.top + bodyEl.scrollTop;
+      const curRelX =
+        (ev.clientX - curRect.left) / renderScale + bodyEl.scrollLeft;
+      const curRelY =
+        (ev.clientY - curRect.top) / renderScale + bodyEl.scrollTop;
 
       const left = Math.min(startRelX, curRelX);
       const top = Math.min(startRelY, curRelY);
@@ -678,14 +703,21 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const locked = Boolean(fence.locked);
   const selectedThemeId = getSelectedThemeId(fence.theme);
   const theme = resolveFenceTheme(fence.theme, systemTheme);
+  const renderScale = getFenceRenderScale(fence, monitors, windowScale);
 
   const handleHeaderMouseDown = (e: React.MouseEvent) => {
     if (locked) return;
     if ((e.target as HTMLElement).closest("button, input, .fence-tab")) return;
     e.preventDefault();
+    const startVisualW = Math.max(1, fence.width * renderScale);
+    const grabRatioX = Math.max(
+      0,
+      Math.min(1, (e.clientX - (fence.x - originX)) / startVisualW)
+    );
+    const grabUnscaledY = (e.clientY - (fence.y - originY)) / renderScale;
     dragOffset.current = {
-      dx: e.clientX - fence.x,
-      dy: e.clientY - fence.y,
+      dx: grabRatioX,
+      dy: grabUnscaledY,
     };
 
     const currentW = fence.width;
@@ -693,8 +725,15 @@ export const FenceCard: React.FC<FenceCardProps> = ({
 
     const onMouseMove = (ev: MouseEvent) => {
       if (!dragOffset.current) return;
-      const rawX = ev.clientX - dragOffset.current.dx;
-      const rawY = ev.clientY - dragOffset.current.dy;
+      const targetScale = getMonitorScaleAtPoint(
+        ev.clientX + originX,
+        ev.clientY + originY,
+        monitors,
+        windowScale
+      );
+      const rawX =
+        ev.clientX + originX - dragOffset.current.dx * currentW * targetScale;
+      const rawY = ev.clientY + originY - dragOffset.current.dy * targetScale;
       const snapped = snapFencePosition(
         rawX,
         rawY,
@@ -702,7 +741,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
         currentH,
         window.innerWidth,
         window.innerHeight,
-        otherFences
+        otherFences,
+        monitors,
+        windowScale
       );
       onUpdate({
         ...fence,
@@ -752,7 +793,11 @@ export const FenceCard: React.FC<FenceCardProps> = ({
           ev.clientY - my,
           window.innerWidth,
           window.innerHeight,
-          otherFences
+          otherFences,
+          220,
+          150,
+          monitors,
+          windowScale
         );
 
         onUpdate({
@@ -908,10 +953,12 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       data-drop-folder-path={activeDropFolderPath}
       style={
         {
-          left: fence.x,
-          top: fence.y,
+          left: fence.x - originX,
+          top: fence.y - originY,
           width: cardWidth,
           height: cardHeight,
+          transform: renderScale !== 1 ? `scale(${renderScale})` : undefined,
+          transformOrigin: renderScale !== 1 ? "top left" : undefined,
           backgroundColor: `rgba(${r}, ${g}, ${b}, ${effectiveAlpha})`,
           borderColor: theme.border,
           "--fence-accent": theme.accent,
@@ -1494,20 +1541,19 @@ export const FenceCard: React.FC<FenceCardProps> = ({
             )}
           </div>
 
-          {/* Subtle Bottom Footer Bar */}
-          {(!hideControls || statusToast !== null || selectedPaths.length > 1) && (
-            <div className="fence-footer">
-              <div className="fence-footer-left">
-                {statusToast !== null ? (
-                  <span className="icon-size-toast">{statusToast}</span>
-                ) : selectedPaths.length > 1 ? (
-                  <span className="icon-size-toast">
-                    已选 {selectedPaths.length} 项
-                  </span>
-                ) : null}
-              </div>
-              {!hideControls && (
-                <div className="fence-footer-right">
+          {/* Subtle Bottom Footer Bar (keep fixed height in pure mode so body area stays identical) */}
+          <div className="fence-footer">
+            <div className="fence-footer-left">
+              {statusToast !== null ? (
+                <span className="icon-size-toast">{statusToast}</span>
+              ) : selectedPaths.length > 1 ? (
+                <span className="icon-size-toast">
+                  已选 {selectedPaths.length} 项
+                </span>
+              ) : null}
+            </div>
+            {!hideControls && (
+              <div className="fence-footer-right">
                   {activeTab && (
                     <div
                       className="sort-popover-anchor"
@@ -1644,7 +1690,6 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                 </div>
               )}
             </div>
-          )}
 
           {!locked && (
             <>

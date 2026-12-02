@@ -13,9 +13,23 @@ pub struct HitRect {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct OverlayBounds {
+pub struct MonitorBounds {
+    pub x: f64,
+    pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub scale: f64,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlayBounds {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub window_scale: f64,
+    pub monitors: Vec<MonitorBounds>,
 }
 
 #[derive(Default)]
@@ -39,13 +53,120 @@ mod win32_impl {
     use super::*;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-        GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM,
-        HWND_TOP, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-        SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
+        GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE,
+        GW_HWNDNEXT, HWND_BOTTOM, HWND_TOP, MONITORINFOF_PRIMARY, SPI_GETWORKAREA, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
     };
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MonitorLayout {
+        pub work_rect: RECT,
+        pub dpi: u32,
+        pub is_primary: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct VirtualDesktopLayout {
+        pub left: i32,
+        pub top: i32,
+        pub width: i32,
+        pub height: i32,
+        pub primary_left: i32,
+        pub primary_top: i32,
+        pub monitors: Vec<MonitorLayout>,
+    }
+
+    unsafe extern "system" fn enum_monitors_proc(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmonitor, &mut mi).as_bool() {
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            let _ = GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            let dpi = if dpi_x >= 48 { dpi_x } else { 96 };
+            let list = &mut *(lparam.0 as *mut Vec<MonitorLayout>);
+            let is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            list.push(MonitorLayout {
+                work_rect: mi.rcWork,
+                dpi,
+                is_primary,
+            });
+        }
+        BOOL(1)
+    }
+
+    /// Enumerate all connected monitors' work areas (excluding taskbars) and per-monitor DPI,
+    /// and compute the bounding virtual rectangle that covers every screen.
+    pub fn get_virtual_desktop_layout() -> VirtualDesktopLayout {
+        unsafe {
+            let mut monitors: Vec<MonitorLayout> = Vec::new();
+            let _ = EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(enum_monitors_proc),
+                LPARAM(&mut monitors as *mut Vec<MonitorLayout> as isize),
+            );
+
+            if monitors.is_empty() {
+                let mut work_area = RECT::default();
+                let _ = SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    Some(&mut work_area as *mut _ as *mut _),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                );
+                monitors.push(MonitorLayout {
+                    work_rect: work_area,
+                    dpi: 96,
+                    is_primary: true,
+                });
+            }
+
+            let min_left = monitors.iter().map(|m| m.work_rect.left).min().unwrap_or(0);
+            let min_top = monitors.iter().map(|m| m.work_rect.top).min().unwrap_or(0);
+            let max_right = monitors
+                .iter()
+                .map(|m| m.work_rect.right)
+                .max()
+                .unwrap_or(1280);
+            let max_bottom = monitors
+                .iter()
+                .map(|m| m.work_rect.bottom)
+                .max()
+                .unwrap_or(720);
+
+            let (primary_left, primary_top) = monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .map(|m| (m.work_rect.left, m.work_rect.top))
+                .unwrap_or((min_left, min_top));
+
+            VirtualDesktopLayout {
+                left: min_left,
+                top: min_top,
+                width: (max_right - min_left).max(800),
+                height: (max_bottom - min_top).max(600),
+                primary_left,
+                primary_top,
+                monitors,
+            }
+        }
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -124,52 +245,90 @@ mod win32_impl {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_TOOLWINDOW.0 as isize));
             bind_owner_to_desktop(hwnd);
 
-            let mut work_area = RECT::default();
-            let _ = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut work_area as *mut _ as *mut _),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-
-            let width = (work_area.right - work_area.left).max(800);
-            let height = (work_area.bottom - work_area.top).max(600);
+            let layout = get_virtual_desktop_layout();
             let z_order = if always_on_bottom { HWND_BOTTOM } else { HWND_TOP };
 
-            let _ = window.set_position(tauri::PhysicalPosition::new(work_area.left, work_area.top));
-            let _ = window.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
+            let _ = window.set_position(tauri::PhysicalPosition::new(layout.left, layout.top));
+            let _ = window.set_size(tauri::PhysicalSize::new(
+                layout.width as u32,
+                layout.height as u32,
+            ));
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
                 hwnd,
                 z_order,
-                work_area.left,
-                work_area.top,
-                width,
-                height,
+                layout.left,
+                layout.top,
+                layout.width,
+                layout.height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
     }
 
-    pub fn get_work_area_logical(window: &WebviewWindow) -> Option<OverlayBounds> {
-        unsafe {
-            let mut work_area = RECT::default();
-            if SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut work_area as *mut _ as *mut _),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .is_ok()
-            {
-                let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
-                let width = ((work_area.right - work_area.left).max(800) as f64) / scale;
-                let height = ((work_area.bottom - work_area.top).max(600) as f64) / scale;
-                return Some(OverlayBounds { width, height });
+    pub fn sync_overlay_geometry_if_needed(
+        window: &WebviewWindow,
+        always_on_bottom: bool,
+        last_layout: &mut Option<VirtualDesktopLayout>,
+    ) -> bool {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return false;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+        let layout = get_virtual_desktop_layout();
+
+        let layout_changed = last_layout.as_ref() != Some(&layout);
+        let rect_drifted = unsafe {
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok() {
+                wr.left != layout.left
+                    || wr.top != layout.top
+                    || (wr.right - wr.left) != layout.width
+                    || (wr.bottom - wr.top) != layout.height
+            } else {
+                false
             }
+        };
+
+        if layout_changed || rect_drifted {
+            *last_layout = Some(layout);
+            setup_desktop_overlay(window, always_on_bottom);
+            return true;
         }
-        None
+        false
+    }
+
+    pub fn get_work_area_logical(window: &WebviewWindow) -> Option<OverlayBounds> {
+        let layout = get_virtual_desktop_layout();
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+
+        let origin_x = (layout.left - layout.primary_left) as f64 / scale;
+        let origin_y = (layout.top - layout.primary_top) as f64 / scale;
+        let width = (layout.width as f64) / scale;
+        let height = (layout.height as f64) / scale;
+
+        let monitors = layout
+            .monitors
+            .into_iter()
+            .map(|m| MonitorBounds {
+                x: (m.work_rect.left - layout.primary_left) as f64 / scale,
+                y: (m.work_rect.top - layout.primary_top) as f64 / scale,
+                width: (m.work_rect.right - m.work_rect.left).max(1) as f64 / scale,
+                height: (m.work_rect.bottom - m.work_rect.top).max(1) as f64 / scale,
+                scale: (m.dpi as f64) / 96.0,
+                is_primary: m.is_primary,
+            })
+            .collect();
+
+        Some(OverlayBounds {
+            origin_x,
+            origin_y,
+            width,
+            height,
+            window_scale: scale,
+            monitors,
+        })
     }
 
     pub fn set_window_bottom(window: &WebviewWindow, bottom: bool) {
@@ -489,6 +648,7 @@ pub fn init_desktop_layer(
     let modal_open = Arc::clone(&state.modal_open);
     let enabled = Arc::clone(&state.click_through_enabled);
     let bottom_flag = Arc::clone(&state.always_on_bottom);
+    let app_handle_for_loop = app.clone();
 
     std::thread::spawn(move || {
         let mut last_ignored: Option<bool> = None;
@@ -496,6 +656,9 @@ pub fn init_desktop_layer(
         let mut last_fg: isize = 0;
         #[cfg(windows)]
         let mut z_tick: u32 = 0;
+        #[cfg(windows)]
+        let mut last_layout: Option<win32_impl::VirtualDesktopLayout> =
+            Some(win32_impl::get_virtual_desktop_layout());
         loop {
             std::thread::sleep(Duration::from_millis(35));
 
@@ -503,8 +666,18 @@ pub fn init_desktop_layer(
             #[cfg(windows)]
             {
                 win32_impl::ensure_overlay_visible(&window, is_bottom);
+                z_tick = z_tick.wrapping_add(1);
+                if z_tick % 35 == 0
+                    && win32_impl::sync_overlay_geometry_if_needed(
+                        &window,
+                        is_bottom,
+                        &mut last_layout,
+                    )
+                {
+                    let bounds = get_overlay_bounds(&app_handle_for_loop);
+                    let _ = app_handle_for_loop.emit("overlay-bounds-changed", &bounds);
+                }
                 if is_bottom {
-                    z_tick = z_tick.wrapping_add(1);
                     win32_impl::enforce_bottom_z_order(&window, &mut last_fg, z_tick % 10 == 0);
                 }
             }
@@ -569,27 +742,53 @@ pub fn restore_overlay(app: &AppHandle, bottom: bool) {
         #[cfg(windows)]
         win32_impl::setup_desktop_overlay(&window, bottom);
         let _ = window.show();
+        let bounds = get_overlay_bounds(app);
+        let _ = app.emit("overlay-bounds-changed", &bounds);
     }
 }
 
 pub fn get_overlay_bounds(app: &AppHandle) -> OverlayBounds {
     if let Some(window) = app.get_webview_window("main") {
-        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
-        if let Ok(size) = window.inner_size() {
-            if size.width > 0 && size.height > 0 {
-                return OverlayBounds {
-                    width: size.width as f64 / scale,
-                    height: size.height as f64 / scale,
-                };
-            }
-        }
         #[cfg(windows)]
         if let Some(bounds) = win32_impl::get_work_area_logical(&window) {
             return bounds;
         }
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+        if let Ok(size) = window.inner_size() {
+            if size.width > 0 && size.height > 0 {
+                let width = size.width as f64 / scale;
+                let height = size.height as f64 / scale;
+                return OverlayBounds {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width,
+                    height,
+                    window_scale: scale,
+                    monitors: vec![MonitorBounds {
+                        x: 0.0,
+                        y: 0.0,
+                        width,
+                        height,
+                        scale,
+                        is_primary: true,
+                    }],
+                };
+            }
+        }
     }
     OverlayBounds {
+        origin_x: 0.0,
+        origin_y: 0.0,
         width: 1280.0,
         height: 720.0,
+        window_scale: 1.0,
+        monitors: vec![MonitorBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+            scale: 1.0,
+            is_primary: true,
+        }],
     }
 }

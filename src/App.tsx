@@ -24,9 +24,14 @@ import {
   FenceTab,
   FileMoveProgress,
   HitRect,
+  OverlayBounds,
 } from "./types";
 import { buildTabLookup, findMatchingRule } from "./utils/organize";
-import { clampFenceToViewport, computeNewFencePosition } from "./utils/snap";
+import {
+  clampFenceToViewport,
+  computeNewFencePosition,
+  getFenceRenderScale,
+} from "./utils/snap";
 import { useResolvedTheme } from "./utils/systemTheme";
 
 interface ContextMenuState {
@@ -97,13 +102,16 @@ export const App: React.FC = () => {
   const [activeFenceId, setActiveFenceId] = useState<string | null>(null);
   const [moveProgress, setMoveProgress] = useState<FileMoveProgress | null>(null);
   const moveProgressTimerRef = useRef<number | null>(null);
-  const [viewportSize, setViewportSize] = useState<{
-    width: number;
-    height: number;
-  }>(() => ({
+  const [overlayBounds, setOverlayBounds] = useState<OverlayBounds>(() => ({
+    origin_x: 0,
+    origin_y: 0,
     width: window.innerWidth,
     height: window.innerHeight,
+    window_scale: window.devicePixelRatio || 1,
+    monitors: [],
   }));
+  const overlayBoundsRef = useRef<OverlayBounds>(overlayBounds);
+  overlayBoundsRef.current = overlayBounds;
 
   const configRef = useRef<AppConfig | null>(null);
   configRef.current = config;
@@ -582,12 +590,18 @@ export const App: React.FC = () => {
       const cfg = configRef.current;
       if (!cfg || cfg.fences_hidden) return null;
       const dpr = window.devicePixelRatio || 1;
-      const lx = physX / dpr;
-      const ly = physY / dpr;
+      const bounds = overlayBoundsRef.current;
+      const lx = physX / dpr + bounds.origin_x;
+      const ly = physY / dpr + bounds.origin_y;
       for (let i = cfg.fences.length - 1; i >= 0; i--) {
         const f = cfg.fences[i];
-        const w = f.width;
-        const h = f.collapsed ? 40 : f.height;
+        const scale = getFenceRenderScale(
+          f,
+          bounds.monitors,
+          bounds.window_scale
+        );
+        const w = f.width * scale;
+        const h = (f.collapsed ? 40 : f.height) * scale;
         if (lx >= f.x && lx <= f.x + w && ly >= f.y && ly <= f.y + h) {
           return f;
         }
@@ -845,55 +859,89 @@ export const App: React.FC = () => {
     };
   }, [persistConfig, refreshAllFiles, runAutoOrganize]);
 
-  // Track overlay viewport size changes (e.g. DPI or resolution change)
+  // Track overlay viewport & multi-monitor layout changes (e.g. DPI, resolution, monitor plug/unplug)
   useEffect(() => {
+    let cancelled = false;
+    const syncOverlayBounds = () => {
+      invoke<OverlayBounds>("get_overlay_bounds")
+        .then((bounds) => {
+          if (!cancelled && bounds.width > 0 && bounds.height > 0) {
+            setOverlayBounds(bounds);
+          }
+        })
+        .catch(() => {});
+    };
+
     const handleResize = () => {
-      setViewportSize({
+      setOverlayBounds((prev) => ({
+        ...prev,
         width: window.innerWidth,
         height: window.innerHeight,
-      });
+      }));
+      syncOverlayBounds();
     };
     window.addEventListener("resize", handleResize);
-    invoke<{ width: number; height: number }>("get_overlay_bounds")
-      .then((bounds) => {
-        if (bounds.width > 0 && bounds.height > 0) {
-          setViewportSize((prev) => ({
-            width: Math.max(prev.width, bounds.width),
-            height: Math.max(prev.height, bounds.height),
-          }));
+    syncOverlayBounds();
+
+    const unlistenPromise = listen<OverlayBounds>(
+      "overlay-bounds-changed",
+      (event) => {
+        if (
+          !cancelled &&
+          event.payload &&
+          event.payload.width > 0 &&
+          event.payload.height > 0
+        ) {
+          setOverlayBounds(event.payload);
         }
-      })
-      .catch(() => {});
-    return () => window.removeEventListener("resize", handleResize);
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("resize", handleResize);
+      unlistenPromise.then((fn) => fn()).catch(() => {});
+    };
   }, []);
 
-  // Ensure every fence stays within the visible overlay viewport visually
-  // without overwriting persisted coordinates during transient startup sizing
+  // Ensure every fence stays within the visible monitor work areas visually
+  // without overwriting persisted coordinates during transient startup sizing or monitor disconnect
   const visibleFences = useMemo(() => {
     if (!config) return [];
     return config.fences.map((f) =>
-      clampFenceToViewport(f, viewportSize.width, viewportSize.height)
+      clampFenceToViewport(
+        f,
+        overlayBounds.width,
+        overlayBounds.height,
+        overlayBounds.monitors,
+        overlayBounds.window_scale
+      )
     );
-  }, [config, viewportSize]);
+  }, [config, overlayBounds]);
 
-  // Sync clickable hit-test regions to Rust
+  // Sync clickable hit-test regions to Rust (in overlay-local logical coordinates)
   useEffect(() => {
     if (!config) return;
     const rects: HitRect[] = [];
 
     if (!config.fences_hidden) {
       for (const f of visibleFences) {
+        const scale = getFenceRenderScale(
+          f,
+          overlayBounds.monitors,
+          overlayBounds.window_scale
+        );
         rects.push({
-          x: f.x,
-          y: f.y,
-          width: f.width,
-          height: f.collapsed ? 40 : f.height,
+          x: f.x - overlayBounds.origin_x,
+          y: f.y - overlayBounds.origin_y,
+          width: f.width * scale,
+          height: (f.collapsed ? 40 : f.height) * scale,
         });
       }
     }
 
     invoke("update_hit_rects", { rects }).catch(console.error);
-  }, [config, visibleFences]);
+  }, [config, visibleFences, overlayBounds]);
 
   const itemMap = useMemo(() => {
     const map = new Map<string, DesktopItem>();
@@ -1283,10 +1331,18 @@ export const App: React.FC = () => {
     const isPointInsideAnyFence = (cx: number, cy: number): boolean => {
       const cfg = configRef.current;
       if (!cfg) return false;
+      const bounds = overlayBoundsRef.current;
+      const vx = cx + bounds.origin_x;
+      const vy = cy + bounds.origin_y;
       return cfg.fences.some((f) => {
-        const w = f.width;
-        const h = f.collapsed ? 40 : f.height;
-        return cx >= f.x && cx <= f.x + w && cy >= f.y && cy <= f.y + h;
+        const scale = getFenceRenderScale(
+          f,
+          bounds.monitors,
+          bounds.window_scale
+        );
+        const w = f.width * scale;
+        const h = (f.collapsed ? 40 : f.height) * scale;
+        return vx >= f.x && vx <= f.x + w && vy >= f.y && vy <= f.y + h;
       });
     };
 
@@ -1556,12 +1612,16 @@ export const App: React.FC = () => {
     const tabId = `tab-${Date.now()}`;
     const width = 340;
     const height = 280;
+    const primaryMonitor =
+      overlayBounds.monitors.find((m) => m.is_primary) ??
+      overlayBounds.monitors[0];
     const { x, y } = computeNewFencePosition(
       width,
       height,
       latestCfg.fences.length,
-      window.innerWidth || viewportSize.width,
-      window.innerHeight || viewportSize.height
+      window.innerWidth || overlayBounds.width,
+      window.innerHeight || overlayBounds.height,
+      primaryMonitor
     );
 
     const newFence: Fence = {
@@ -1837,6 +1897,10 @@ export const App: React.FC = () => {
               key={fence.id}
               fence={fence}
               otherFences={visibleFences.filter((f) => f.id !== fence.id)}
+              originX={overlayBounds.origin_x}
+              originY={overlayBounds.origin_y}
+              monitors={overlayBounds.monitors}
+              windowScale={overlayBounds.window_scale}
               opacity={config.fence_opacity ?? 0.72}
               iconSize={fence.icon_size ?? config.icon_size ?? 36}
               hideControls={Boolean(config.hide_fence_controls)}

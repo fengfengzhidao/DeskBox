@@ -77,6 +77,24 @@ export interface HitRect {
   height: number;
 }
 
+export interface MonitorBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+  is_primary: boolean;
+}
+
+export interface OverlayBounds {
+  origin_x: number;
+  origin_y: number;
+  width: number;
+  height: number;
+  window_scale: number;
+  monitors: MonitorBounds[];
+}
+
 export interface UpdateInfo {
   current_version: string;
   latest_version: string;

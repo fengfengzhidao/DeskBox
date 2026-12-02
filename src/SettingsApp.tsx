@@ -29,7 +29,9 @@ import {
   AppConfig,
   Fence,
   FenceTab,
+  MonitorBounds,
   OrganizeRule,
+  OverlayBounds,
   ThemeMode,
   UpdateInfo,
   UpdateProgress,
@@ -205,13 +207,16 @@ export const SettingsApp: React.FC = () => {
   ) => {
     let viewportW = window.screen.availWidth || 1280;
     let viewportH = window.screen.availHeight || 720;
+    let primaryMonitor: MonitorBounds | undefined;
     try {
-      const bounds = await invoke<{ width: number; height: number }>(
-        "get_overlay_bounds"
-      );
+      const bounds = await invoke<OverlayBounds>("get_overlay_bounds");
       if (bounds.width > 0 && bounds.height > 0) {
         viewportW = bounds.width;
         viewportH = bounds.height;
+      }
+      if (bounds.monitors && bounds.monitors.length > 0) {
+        primaryMonitor =
+          bounds.monitors.find((m) => m.is_primary) ?? bounds.monitors[0];
       }
     } catch {
       // fallback to screen avail dimensions
@@ -221,7 +226,8 @@ export const SettingsApp: React.FC = () => {
       height,
       existingCount,
       viewportW,
-      viewportH
+      viewportH,
+      primaryMonitor
     );
   };
 
@@ -567,7 +573,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.4.0</div>
+            <div className="brand-sub">控制中心 v1.4.1</div>
           </div>
         </div>
 
