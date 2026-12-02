@@ -573,7 +573,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.4.3</div>
+            <div className="brand-sub">控制中心 v1.4.4</div>
           </div>
         </div>
 

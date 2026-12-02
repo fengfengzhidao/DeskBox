@@ -60,9 +60,9 @@ mod win32_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
         GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM,
-        HWND_TOP, MONITORINFOF_PRIMARY, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+        ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV,
+        HWND_BOTTOM, HWND_TOP, MONITORINFOF_PRIMARY, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
     };
 
@@ -327,16 +327,12 @@ mod win32_impl {
         }
     }
 
-    pub fn ensure_overlay_visible(window: &WebviewWindow, always_on_bottom: bool) {
+    pub fn is_overlay_hidden_or_iconic(window: &WebviewWindow) -> bool {
         let Ok(raw_hwnd) = window.hwnd() else {
-            return;
+            return false;
         };
         let hwnd = HWND(raw_hwnd.0);
-        unsafe {
-            if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
-                setup_desktop_overlay(window, always_on_bottom);
-            }
-        }
+        unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
     }
 
     fn get_window_class(hwnd: HWND) -> Option<String> {
@@ -445,15 +441,29 @@ mod win32_impl {
                 ZOrderAction::None => {}
                 ZOrderAction::RaiseAboveDesktop => {
                     bind_owner_to_desktop(hwnd);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOP,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+                    // Place our overlay DIRECTLY above the desktop host (Progman/WorkerW),
+                    // NEVER blindly at HWND_TOP:
+                    // - On Win+D, Windows raises desktop_host above all apps, so directly above
+                    //   desktop_host keeps fences visible across all monitors.
+                    // - On dual-monitor when clicking blank desktop on Monitor 2 while Chrome is
+                    //   open on Monitor 1, desktop_host stays below Chrome, so inserting after
+                    //   GetWindow(desktop_host, GW_HWNDPREV) keeps fences BELOW Chrome!
+                    let desktop_host = find_desktop_host_hwnd();
+                    if !desktop_host.0.is_null() {
+                        let prev = GetWindow(desktop_host, GW_HWNDPREV).unwrap_or_default();
+                        if prev != hwnd {
+                            let insert_after = if prev.0.is_null() { HWND_TOP } else { prev };
+                            let _ = SetWindowPos(
+                                hwnd,
+                                insert_after,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
                 }
                 ZOrderAction::SinkToBottom => {
                     bind_owner_to_desktop(hwnd);
@@ -666,7 +676,9 @@ pub fn init_desktop_layer(
     let rects = Arc::clone(&state.rects);
     let modal_open = Arc::clone(&state.modal_open);
     let enabled = Arc::clone(&state.click_through_enabled);
+    #[cfg(windows)]
     let bottom_flag = Arc::clone(&state.always_on_bottom);
+    #[cfg(windows)]
     let app_handle_for_loop = app.clone();
 
     std::thread::spawn(move || {
@@ -680,13 +692,27 @@ pub fn init_desktop_layer(
             Some(win32_impl::get_virtual_desktop_layout());
         #[cfg(windows)]
         let z_pending = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let restore_pending = Arc::new(AtomicBool::new(false));
         loop {
             std::thread::sleep(Duration::from_millis(35));
 
-            let is_bottom = *bottom_flag.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(windows)]
             {
-                win32_impl::ensure_overlay_visible(&window, is_bottom);
+                let is_bottom = *bottom_flag.lock().unwrap_or_else(|e| e.into_inner());
+                if win32_impl::is_overlay_hidden_or_iconic(&window)
+                    && !restore_pending.swap(true, Ordering::AcqRel)
+                {
+                    let win_clone = window.clone();
+                    let pending_clone = Arc::clone(&restore_pending);
+                    let res = app_handle_for_loop.run_on_main_thread(move || {
+                        win32_impl::setup_desktop_overlay(&win_clone, is_bottom);
+                        pending_clone.store(false, Ordering::Release);
+                    });
+                    if res.is_err() {
+                        restore_pending.store(false, Ordering::Release);
+                    }
+                }
                 z_tick = z_tick.wrapping_add(1);
                 if z_tick % 35 == 0 && win32_impl::check_layout_changed(&mut last_layout) {
                     let app_clone = app_handle_for_loop.clone();
