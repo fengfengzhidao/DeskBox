@@ -42,13 +42,75 @@ mod win32_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
         GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM, HWND_TOP,
-        SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-        SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
+        ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM,
+        HWND_TOP, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+        SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe extern "system" fn enum_windows_find_desktop_host(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let shell_view_name = to_wide("SHELLDLL_DefView");
+        if let Ok(def_view) = FindWindowExW(
+            hwnd,
+            HWND::default(),
+            PCWSTR(shell_view_name.as_ptr()),
+            PCWSTR::null(),
+        ) {
+            if !def_view.0.is_null() {
+                let target_ptr = lparam.0 as *mut HWND;
+                *target_ptr = hwnd;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    /// Find the top-level desktop host window (Progman or WorkerW owning SHELLDLL_DefView).
+    /// Setting it as our overlay's owner (GWLP_HWNDPARENT) keeps fences visible during Win+D.
+    fn find_desktop_host_hwnd() -> HWND {
+        unsafe {
+            let progman_name = to_wide("Progman");
+            let progman =
+                FindWindowW(PCWSTR(progman_name.as_ptr()), PCWSTR::null()).unwrap_or_default();
+            if !progman.0.is_null() {
+                let shell_view_name = to_wide("SHELLDLL_DefView");
+                if let Ok(def_view) = FindWindowExW(
+                    progman,
+                    HWND::default(),
+                    PCWSTR(shell_view_name.as_ptr()),
+                    PCWSTR::null(),
+                ) {
+                    if !def_view.0.is_null() {
+                        return progman;
+                    }
+                }
+            }
+
+            let mut host = HWND::default();
+            let _ = EnumWindows(
+                Some(enum_windows_find_desktop_host),
+                LPARAM(&mut host as *mut HWND as isize),
+            );
+            if !host.0.is_null() {
+                return host;
+            }
+            progman
+        }
+    }
+
+    fn bind_owner_to_desktop(hwnd: HWND) {
+        unsafe {
+            let desktop_host = find_desktop_host_hwnd();
+            if !desktop_host.0.is_null() && desktop_host != hwnd {
+                let current_owner = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT);
+                if current_owner != desktop_host.0 as isize {
+                    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, desktop_host.0 as isize);
+                }
+            }
+        }
     }
 
     pub fn setup_desktop_overlay(window: &WebviewWindow, always_on_bottom: bool) {
@@ -60,6 +122,7 @@ mod win32_impl {
         unsafe {
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_TOOLWINDOW.0 as isize));
+            bind_owner_to_desktop(hwnd);
 
             let mut work_area = RECT::default();
             let _ = SystemParametersInfoW(
@@ -175,8 +238,30 @@ mod win32_impl {
                 return;
             }
 
+            // When user presses Win+D or focuses the Desktop (Progman / WorkerW / SHELLDLL_DefView),
+            // keep the overlay owned by the desktop host and NEVER sink it behind the raised desktop!
+            if !fg.0.is_null() && is_desktop_shell_class(fg) {
+                if fg_changed || periodic_check {
+                    bind_owner_to_desktop(hwnd);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                return;
+            }
+
             if !fg_changed && !periodic_check {
                 return;
+            }
+
+            if periodic_check {
+                bind_owner_to_desktop(hwnd);
             }
 
             // Check if any visible non-desktop window currently sits behind our overlay
