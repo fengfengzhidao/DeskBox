@@ -34,6 +34,14 @@ pub struct Fence {
     pub icon_size: Option<u32>,
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default)]
+    pub sort_order: Option<String>,
+    #[serde(default)]
+    pub sort_dirs_first: Option<bool>,
+    #[serde(default)]
+    pub auto_sort: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

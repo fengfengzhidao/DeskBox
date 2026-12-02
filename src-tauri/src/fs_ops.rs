@@ -17,6 +17,8 @@ pub struct DesktopItem {
     pub is_shortcut: bool,
     pub source: String,
     pub icon_base64: Option<String>,
+    pub size: u64,
+    pub modified_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,6 +107,19 @@ pub fn build_item_from_path(
     };
     let path_str = path.to_string_lossy().to_string();
     let icon_base64 = extract_icon_as_png_data_url(&path_str, show_shortcut_arrow);
+    let (size, modified_ms) = match fs::metadata(path) {
+        Ok(meta) => {
+            let sz = if is_dir { 0 } else { meta.len() };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            (sz, mtime)
+        }
+        Err(_) => (0, 0),
+    };
 
     Some(DesktopItem {
         name: display_name,
@@ -114,6 +129,8 @@ pub fn build_item_from_path(
         is_shortcut,
         source: source.to_string(),
         icon_base64,
+        size,
+        modified_ms,
     })
 }
 

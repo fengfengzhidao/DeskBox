@@ -218,6 +218,11 @@ fn trigger_one_click_organize(app: AppHandle) {
 }
 
 #[tauri::command]
+fn notify_organize_result(app: AppHandle, count: usize) {
+    let _ = app.emit("organize-completed", count);
+}
+
+#[tauri::command]
 fn open_settings_window(app: AppHandle) {
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.unminimize();
@@ -450,6 +455,7 @@ pub fn run() {
             load_app_config,
             save_app_config,
             trigger_one_click_organize,
+            notify_organize_result,
             open_settings_window,
             update_hit_rects,
             set_modal_open,

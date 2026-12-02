@@ -233,6 +233,7 @@ body.settings-mode #root {
 }
 
 .fence-body {
+  position: relative;
   flex: 1;
   padding: 6px 10px;
   overflow-y: auto;
@@ -2248,4 +2249,367 @@ body.settings-light .proxy-test-banner.err {
     opacity: 1;
     transform: translateY(0);
   }
+}
+
+/* ==================== Marquee Selection Box ==================== */
+
+.marquee-box {
+  position: absolute;
+  pointer-events: none;
+  background: rgba(59, 130, 246, 0.22);
+  border: 1px solid rgba(96, 165, 250, 0.85);
+  border-radius: 4px;
+  z-index: 20;
+}
+
+.fence-card.fence-theme-light .marquee-box {
+  background: rgba(37, 99, 235, 0.16);
+  border-color: rgba(37, 99, 235, 0.7);
+}
+
+/* ==================== Multi-Drag Count Badge ==================== */
+
+.drag-ghost .item-icon {
+  position: relative;
+}
+
+.drag-count-badge {
+  position: absolute;
+  top: -6px;
+  right: -8px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+/* ==================== Sort Popover ==================== */
+
+.sort-popover-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.footer-icon-btn.active {
+  color: #60a5fa;
+  background: rgba(59, 130, 246, 0.2);
+}
+
+.fence-card.fence-theme-light .footer-icon-btn.active {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.14);
+}
+
+.sort-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  min-width: 168px;
+  padding: 6px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(14px);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sort-popover-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(148, 163, 184, 0.9);
+  padding: 3px 8px 5px;
+}
+
+.sort-popover-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: none;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s;
+}
+
+.sort-popover-item:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.sort-popover-item.active {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+  font-weight: 500;
+}
+
+.sort-popover-meta {
+  font-size: 11px;
+  color: rgba(148, 163, 184, 0.95);
+}
+
+.sort-popover-item.active .sort-popover-meta {
+  color: #93c5fd;
+}
+
+.sort-popover-check {
+  width: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #60a5fa;
+}
+
+.sort-popover-sep {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.1);
+  margin: 4px 2px;
+}
+
+.fence-card.fence-theme-light .sort-popover {
+  background: rgba(255, 255, 255, 0.97);
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16);
+}
+
+.fence-card.fence-theme-light .sort-popover-title {
+  color: #64748b;
+}
+
+.fence-card.fence-theme-light .sort-popover-item {
+  color: #1e293b;
+}
+
+.fence-card.fence-theme-light .sort-popover-item:hover {
+  background: rgba(15, 23, 42, 0.06);
+}
+
+.fence-card.fence-theme-light .sort-popover-item.active {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563eb;
+}
+
+.fence-card.fence-theme-light .sort-popover-item.active .sort-popover-meta,
+.fence-card.fence-theme-light .sort-popover-check {
+  color: #2563eb;
+}
+
+.fence-card.fence-theme-light .sort-popover-sep {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+/* ==================== Auto-Organize Rules UI ==================== */
+
+.rule-editor-card {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.rule-empty-warn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #fbbf24;
+  font-size: 13px;
+}
+
+.rule-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.rule-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rule-field label {
+  font-size: 12px;
+  color: #94a3b8;
+  font-weight: 500;
+}
+
+.rule-field input,
+.rule-field select,
+.rule-target-select {
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f1f5f9;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+  outline: none;
+}
+
+.rule-field input:focus,
+.rule-field select:focus,
+.rule-target-select:focus {
+  border-color: #3b82f6;
+}
+
+.rule-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.rule-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rule-presets-label {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rule-item-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 16px;
+  border-radius: 12px;
+  background: rgba(30, 41, 59, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: opacity 0.15s;
+}
+
+.rule-item-card.rule-disabled {
+  opacity: 0.58;
+}
+
+.rule-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rule-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rule-item-head strong {
+  font-size: 14px;
+  color: #f8fafc;
+}
+
+.rule-pattern-code {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.7);
+  color: #cbd5e1;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge-warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+
+.rule-item-target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.rule-target-select {
+  padding: 4px 8px;
+  font-size: 12px;
+  max-width: 260px;
+}
+
+.rule-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rule-item-actions .icon-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+/* Light theme overrides for Rules UI */
+
+body.settings-light .rule-empty-warn {
+  color: #b45309;
+}
+
+body.settings-light .rule-field label,
+body.settings-light .rule-presets-label,
+body.settings-light .rule-item-target {
+  color: #64748b;
+}
+
+body.settings-light .rule-field input,
+body.settings-light .rule-field select,
+body.settings-light .rule-target-select {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+body.settings-light .rule-item-card {
+  background: #ffffff;
+  border-color: #e2e8f0;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+body.settings-light .rule-item-head strong {
+  color: #0f172a;
+}
+
+body.settings-light .rule-pattern-code {
+  background: #f1f5f9;
+  color: #334155;
+  border-color: #e2e8f0;
+}
+
+body.settings-light .badge-warn {
+  background: rgba(245, 158, 11, 0.15);
+  color: #b45309;
 }

@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Check,
   Download,
   ExternalLink,
@@ -16,8 +18,10 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  Sparkles,
   Sun,
   Trash2,
+  Wand2,
   Wifi,
 } from "lucide-react";
 import appIcon from "./assets/app-icon.png";
@@ -25,15 +29,21 @@ import {
   AppConfig,
   Fence,
   FenceTab,
+  OrganizeRule,
   ThemeMode,
   UpdateInfo,
   UpdateProgress,
 } from "./types";
+import {
+  getMatchTypeLabel,
+  RULE_PRESETS,
+  RulePreset,
+} from "./utils/organize";
 import { computeNewFencePosition } from "./utils/snap";
 import { useResolvedTheme } from "./utils/systemTheme";
 import { FENCE_THEMES, getSelectedThemeId } from "./utils/themes";
 
-type NavKey = "fences" | "settings" | "proxy";
+type NavKey = "fences" | "rules" | "settings" | "proxy";
 
 interface ToggleSwitchProps {
   checked: boolean;
@@ -56,6 +66,13 @@ export const SettingsApp: React.FC = () => {
   const [activeNav, setActiveNav] = useState<NavKey>("fences");
   const [newFenceTitle, setNewFenceTitle] = useState("");
   const [showClearConfirm, setShowClearConfirm] = useState(false);
+
+  const [ruleName, setRuleName] = useState("");
+  const [ruleMatchType, setRuleMatchType] =
+    useState<OrganizeRule["match_type"]>("ext");
+  const [rulePattern, setRulePattern] = useState("");
+  const [ruleTargetTabId, setRuleTargetTabId] = useState("");
+  const [organizing, setOrganizing] = useState(false);
 
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -156,6 +173,16 @@ export const SettingsApp: React.FC = () => {
       }
     );
 
+    const unlistenOrganize = listen<number>("organize-completed", (event) => {
+      setOrganizing(false);
+      const count = event.payload ?? 0;
+      if (count > 0) {
+        showSettingsToast(`已自动整理 ${count} 个桌面项目`);
+      } else {
+        showSettingsToast("当前桌面没有匹配规则的项目", true);
+      }
+    });
+
     // Silent update check on open
     handleCheckUpdate(true);
 
@@ -163,8 +190,9 @@ export const SettingsApp: React.FC = () => {
       document.body.classList.remove("settings-mode");
       unlistenPromise.then((u) => u());
       unlistenProgress.then((u) => u());
+      unlistenOrganize.then((u) => u());
     };
-  }, [handleCheckUpdate]);
+  }, [handleCheckUpdate, showSettingsToast]);
 
   if (!config) {
     return <div className="settings-loading">正在加载配置...</div>;
@@ -423,6 +451,115 @@ export const SettingsApp: React.FC = () => {
     persistConfig({ ...config, fences: [], rules: [] });
   };
 
+  const allTabOptions = config.fences.flatMap((fence, fIdx) =>
+    fence.tabs.map((tab) => ({
+      id: tab.id,
+      label: `分区 #${fIdx + 1} / ${tab.title}${tab.mapped_path ? " (映射)" : ""}`,
+    }))
+  );
+  const effectiveTargetTabId =
+    allTabOptions.some((t) => t.id === ruleTargetTabId)
+      ? ruleTargetTabId
+      : allTabOptions[0]?.id ?? "";
+
+  const handleAddRule = () => {
+    if (!effectiveTargetTabId) {
+      showSettingsToast("请先在「分区与标签管理」中创建至少一个分区", false);
+      return;
+    }
+    const needsPattern =
+      ruleMatchType === "ext" || ruleMatchType === "keyword";
+    const trimmedPattern = rulePattern.trim();
+    if (needsPattern && !trimmedPattern) {
+      showSettingsToast(
+        ruleMatchType === "ext"
+          ? "请输入至少一个扩展名（如 pdf,docx）"
+          : "请输入名称关键词",
+        false
+      );
+      return;
+    }
+    const defaultName =
+      ruleName.trim() ||
+      (trimmedPattern
+        ? `${getMatchTypeLabel(ruleMatchType)}: ${trimmedPattern}`
+        : getMatchTypeLabel(ruleMatchType));
+
+    const nextRule: OrganizeRule = {
+      id: `rule-${Date.now()}`,
+      name: defaultName,
+      target_tab_id: effectiveTargetTabId,
+      match_type: ruleMatchType,
+      pattern: trimmedPattern,
+      enabled: true,
+    };
+    persistConfig({ ...config, rules: [...config.rules, nextRule] });
+    setRuleName("");
+    setRulePattern("");
+    showSettingsToast(`已添加规则「${defaultName}」`);
+  };
+
+  const handleAddPresetRule = (preset: RulePreset) => {
+    if (!effectiveTargetTabId) {
+      showSettingsToast("请先创建至少一个目标分区", false);
+      return;
+    }
+    const nextRule: OrganizeRule = {
+      id: `rule-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      name: preset.name,
+      target_tab_id: effectiveTargetTabId,
+      match_type: preset.match_type,
+      pattern: preset.pattern,
+      enabled: true,
+    };
+    persistConfig({ ...config, rules: [...config.rules, nextRule] });
+    showSettingsToast(`已添加预设规则「${preset.name}」`);
+  };
+
+  const handleToggleRule = (ruleId: string, enabled: boolean) => {
+    const nextRules = config.rules.map((r) =>
+      r.id === ruleId ? { ...r, enabled } : r
+    );
+    persistConfig({ ...config, rules: nextRules });
+  };
+
+  const handleDeleteRule = (ruleId: string) => {
+    persistConfig({
+      ...config,
+      rules: config.rules.filter((r) => r.id !== ruleId),
+    });
+  };
+
+  const handleChangeRuleTarget = (ruleId: string, targetTabId: string) => {
+    const nextRules = config.rules.map((r) =>
+      r.id === ruleId ? { ...r, target_tab_id: targetTabId } : r
+    );
+    persistConfig({ ...config, rules: nextRules });
+  };
+
+  const handleMoveRule = (index: number, delta: -1 | 1) => {
+    const targetIdx = index + delta;
+    if (targetIdx < 0 || targetIdx >= config.rules.length) return;
+    const nextRules = [...config.rules];
+    const [moved] = nextRules.splice(index, 1);
+    nextRules.splice(targetIdx, 0, moved);
+    persistConfig({ ...config, rules: nextRules });
+  };
+
+  const handleTriggerOrganize = async () => {
+    if (config.rules.filter((r) => r.enabled).length === 0) {
+      showSettingsToast("请先添加并启用至少一条整理规则", false);
+      return;
+    }
+    setOrganizing(true);
+    try {
+      await invoke("trigger_one_click_organize");
+    } catch (err) {
+      setOrganizing(false);
+      showSettingsToast(`触发整理失败：${String(err)}`, false);
+    }
+  };
+
   return (
     <div className="settings-shell">
       <aside className="settings-sidebar">
@@ -430,7 +567,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.3.8</div>
+            <div className="brand-sub">控制中心 v1.4.0</div>
           </div>
         </div>
 
@@ -440,6 +577,19 @@ export const SettingsApp: React.FC = () => {
             onClick={() => setActiveNav("fences")}
           >
             <LayoutGrid size={16} /> 分区与标签管理
+          </button>
+          <button
+            className={`nav-item ${activeNav === "rules" ? "active" : ""}`}
+            onClick={() => setActiveNav("rules")}
+          >
+            <Sparkles size={16} />
+            <span>自动整理规则</span>
+            {config.rules.some((r) => r.enabled) && (
+              <span
+                className="nav-proxy-dot"
+                title={`已启用 ${config.rules.filter((r) => r.enabled).length} 条规则`}
+              />
+            )}
           </button>
           <button
             className={`nav-item ${activeNav === "settings" ? "active" : ""}`}
@@ -587,6 +737,244 @@ export const SettingsApp: React.FC = () => {
                       </div>
                     </div>
                   </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
+        {activeNav === "rules" && (
+          <section className="settings-section">
+            <div className="section-header">
+              <h2>自动整理规则</h2>
+              <p>
+                按文件扩展名、关键词、快捷方式或文件夹类型，自动将桌面新增文件归入指定分区或映射目录。
+              </p>
+            </div>
+
+            <div className="setting-group-card">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <strong>桌面新增文件自动归类</strong>
+                  <p>
+                    开启后，新保存到桌面的文件会按下方规则顺序自动收纳至对应分区（主动拖回桌面的文件不会被拉回）。
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={config.auto_organize}
+                  onChange={(checked) =>
+                    persistConfig({ ...config, auto_organize: checked })
+                  }
+                />
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-info">
+                  <strong>一键整理当前桌面</strong>
+                  <p>
+                    立即扫描当前桌面上的所有文件与快捷方式，按已启用的规则归入对应分区或映射文件夹。
+                  </p>
+                </div>
+                <button
+                  className="primary-btn"
+                  disabled={organizing}
+                  onClick={handleTriggerOrganize}
+                >
+                  <Wand2 size={15} />
+                  {organizing ? "正在整理..." : "一键整理桌面"}
+                </button>
+              </div>
+            </div>
+
+            <div className="setting-group-label">新建归类规则</div>
+            <div className="setting-group-card rule-editor-card">
+              {allTabOptions.length === 0 ? (
+                <div className="rule-empty-warn">
+                  <AlertTriangle size={16} />
+                  <span>
+                    请先在「分区与标签管理」中新建至少一个桌面分区或映射文件夹，再配置归类规则。
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <div className="rule-form-grid">
+                    <div className="rule-field">
+                      <label>规则名称</label>
+                      <input
+                        type="text"
+                        placeholder="如：办公文档（留空自动命名）"
+                        value={ruleName}
+                        onChange={(e) => setRuleName(e.target.value)}
+                      />
+                    </div>
+                    <div className="rule-field">
+                      <label>匹配方式</label>
+                      <select
+                        value={ruleMatchType}
+                        onChange={(e) =>
+                          setRuleMatchType(
+                            e.target.value as OrganizeRule["match_type"]
+                          )
+                        }
+                      >
+                        <option value="ext">按文件扩展名</option>
+                        <option value="keyword">按文件名关键词</option>
+                        <option value="is_shortcut">快捷方式 (.lnk / .url)</option>
+                        <option value="is_dir">文件夹</option>
+                      </select>
+                    </div>
+                    <div className="rule-field">
+                      <label>
+                        {ruleMatchType === "ext"
+                          ? "扩展名（逗号分隔）"
+                          : ruleMatchType === "keyword"
+                          ? "关键词（逗号分隔）"
+                          : "名称过滤（可选）"}
+                      </label>
+                      <input
+                        type="text"
+                        placeholder={
+                          ruleMatchType === "ext"
+                            ? "例如：pdf,docx,xlsx"
+                            : ruleMatchType === "keyword"
+                            ? "例如：截图,周报,合同"
+                            : "留空匹配全部，或填关键词过滤"
+                        }
+                        value={rulePattern}
+                        onChange={(e) => setRulePattern(e.target.value)}
+                        onKeyDown={(e) => e.key === "Enter" && handleAddRule()}
+                      />
+                    </div>
+                    <div className="rule-field">
+                      <label>归入目标分区 / 标签</label>
+                      <select
+                        value={effectiveTargetTabId}
+                        onChange={(e) => setRuleTargetTabId(e.target.value)}
+                      >
+                        {allTabOptions.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <div className="rule-form-actions">
+                    <div className="rule-presets">
+                      <span className="rule-presets-label">快捷预设：</span>
+                      {RULE_PRESETS.map((preset) => (
+                        <button
+                          key={preset.name}
+                          className="small-btn"
+                          title={preset.description}
+                          onClick={() => handleAddPresetRule(preset)}
+                        >
+                          + {preset.name}
+                        </button>
+                      ))}
+                    </div>
+                    <button className="primary-btn" onClick={handleAddRule}>
+                      <Plus size={15} /> 添加规则
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="setting-group-label">
+              已配置规则（按从上到下优先匹配，共 {config.rules.length} 条）
+            </div>
+            {config.rules.length === 0 ? (
+              <div className="empty-state">
+                <Sparkles size={36} opacity={0.4} />
+                <h3>还没有自动整理规则</h3>
+                <p>在上方填写条件或点击快捷预设，即可让桌面文件自动归位。</p>
+              </div>
+            ) : (
+              <div className="rule-list">
+                {config.rules.map((rule, idx) => {
+                  const targetValid = allTabOptions.some(
+                    (opt) => opt.id === rule.target_tab_id
+                  );
+                  return (
+                    <div
+                      key={rule.id}
+                      className={`rule-item-card ${
+                        rule.enabled ? "" : "rule-disabled"
+                      }`}
+                    >
+                      <div className="rule-item-main">
+                        <div className="rule-item-head">
+                          <strong>{rule.name}</strong>
+                          <span className="badge">
+                            {getMatchTypeLabel(rule.match_type)}
+                          </span>
+                          {rule.pattern && (
+                            <code className="rule-pattern-code">
+                              {rule.pattern}
+                            </code>
+                          )}
+                          {!targetValid && (
+                            <span className="badge badge-warn">
+                              目标标签已删除
+                            </span>
+                          )}
+                        </div>
+                        <div className="rule-item-target">
+                          <span>归入：</span>
+                          <select
+                            className="rule-target-select"
+                            value={targetValid ? rule.target_tab_id : ""}
+                            onChange={(e) =>
+                              handleChangeRuleTarget(rule.id, e.target.value)
+                            }
+                          >
+                            {!targetValid && (
+                              <option value="" disabled>
+                                请重新选择目标标签...
+                              </option>
+                            )}
+                            {allTabOptions.map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      <div className="rule-item-actions">
+                        <button
+                          className="icon-btn"
+                          title="上移优先级"
+                          disabled={idx === 0}
+                          onClick={() => handleMoveRule(idx, -1)}
+                        >
+                          <ArrowUp size={14} />
+                        </button>
+                        <button
+                          className="icon-btn"
+                          title="下移优先级"
+                          disabled={idx === config.rules.length - 1}
+                          onClick={() => handleMoveRule(idx, 1)}
+                        >
+                          <ArrowDown size={14} />
+                        </button>
+                        <ToggleSwitch
+                          checked={rule.enabled}
+                          onChange={(checked) =>
+                            handleToggleRule(rule.id, checked)
+                          }
+                        />
+                        <button
+                          className="icon-btn danger"
+                          title="删除规则"
+                          onClick={() => handleDeleteRule(rule.id)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </div>
                   );
                 })}
               </div>

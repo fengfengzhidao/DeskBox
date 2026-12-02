@@ -6,7 +6,12 @@ export interface DesktopItem {
   is_shortcut: boolean;
   source: string;
   icon_base64: string | null;
+  size: number;
+  modified_ms: number;
 }
+
+export type SortBy = "manual" | "name" | "modified" | "size" | "type";
+export type SortOrder = "asc" | "desc";
 
 export interface FenceTab {
   id: string;
@@ -29,6 +34,10 @@ export interface Fence {
   locked?: boolean;
   icon_size?: number | null;
   theme?: string | null;
+  sort_by?: SortBy | null;
+  sort_order?: SortOrder | null;
+  sort_dirs_first?: boolean | null;
+  auto_sort?: boolean;
 }
 
 export interface OrganizeRule {

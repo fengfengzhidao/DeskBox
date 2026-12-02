@@ -22,8 +22,9 @@ import {
   Unlock,
   X,
 } from "lucide-react";
-import { DesktopItem, Fence, FenceTab } from "../types";
+import { DesktopItem, Fence, FenceTab, SortBy, SortOrder } from "../types";
 import { ResizeDir, snapFencePosition, snapFenceResize } from "../utils/snap";
+import { getSortLabel, SORT_OPTIONS, sortDesktopItems } from "../utils/sort";
 import { ResolvedTheme } from "../utils/systemTheme";
 import {
   computeThemeAlpha,
@@ -44,10 +45,12 @@ interface FenceCardProps {
   iconSize: number;
   hideControls?: boolean;
   systemTheme: ResolvedTheme;
-  selectedItemPath: string | null;
+  isActiveFence: boolean;
+  selectedPaths: string[];
+  selectionAnchorPath: string | null;
   pendingRenamePath?: string | null;
   isExternalDragOver: boolean;
-  draggingItemPath: string | null;
+  draggingItemPaths: string[];
   hoverTargetItemPath: string | null;
   hoverDropIntoDirPath?: string | null;
   hoverTargetTabId: string | null;
@@ -55,7 +58,11 @@ interface FenceCardProps {
   itemsByTab: Record<string, DesktopItem[]>;
   onUpdate: (updated: Fence) => void;
   onChangeIconSize: (fenceId: string, size: number) => void;
-  onSelectItem: (fenceId: string, path: string | null) => void;
+  onSelectItems: (
+    fenceId: string,
+    paths: string[],
+    anchorPath?: string | null
+  ) => void;
   onActivateFence: (fenceId: string) => void;
   onConsumePendingRename?: () => void;
   onRenameItem: (
@@ -69,6 +76,7 @@ interface FenceCardProps {
   onStartPointerDrag: (
     e: React.MouseEvent,
     item: DesktopItem,
+    dragItems: DesktopItem[],
     fenceId: string,
     tabId: string,
     fromFolder?: boolean
@@ -99,10 +107,12 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   iconSize,
   hideControls = false,
   systemTheme,
-  selectedItemPath,
+  isActiveFence,
+  selectedPaths,
+  selectionAnchorPath,
   pendingRenamePath,
   isExternalDragOver,
-  draggingItemPath,
+  draggingItemPaths,
   hoverTargetItemPath,
   hoverDropIntoDirPath,
   hoverTargetTabId,
@@ -110,7 +120,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   itemsByTab,
   onUpdate,
   onChangeIconSize,
-  onSelectItem,
+  onSelectItems,
   onActivateFence,
   onConsumePendingRename,
   onRenameItem,
@@ -125,9 +135,19 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const [editingTitle, setEditingTitle] = useState("");
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [sortAsc, setSortAsc] = useState(true);
   const [statusToast, setStatusToast] = useState<string | null>(null);
   const [showThemePicker, setShowThemePicker] = useState(false);
+  const [showSortMenu, setShowSortMenu] = useState(false);
+
+  // Marquee drag-box selection state
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const marqueeJustEndedRef = useRef(false);
 
   // Inline item rename state
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
@@ -236,13 +256,27 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     };
   }, [onChangeIconSize, showToast]);
 
-  // Close theme picker when clicking outside
+  // Close theme picker & sort popover when clicking outside
   useEffect(() => {
-    if (!showThemePicker) return;
-    const close = () => setShowThemePicker(false);
+    if (!showThemePicker && !showSortMenu) return;
+    const close = () => {
+      setShowThemePicker(false);
+      setShowSortMenu(false);
+    };
     window.addEventListener("click", close);
     return () => window.removeEventListener("click", close);
-  }, [showThemePicker]);
+  }, [showThemePicker, showSortMenu]);
+
+  const sortBy: SortBy = (fence.sort_by as SortBy) || "manual";
+  const sortOrder: SortOrder = (fence.sort_order as SortOrder) || "asc";
+  const sortDirsFirst: boolean = fence.sort_dirs_first ?? true;
+  const autoSort: boolean = Boolean(fence.auto_sort);
+
+  const selectedPathSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
+  const draggingPathSet = useMemo(
+    () => new Set(draggingItemPaths),
+    [draggingItemPaths]
+  );
 
   const rawItems = isBrowsingSubfolder
     ? browseItems
@@ -252,9 +286,25 @@ export const FenceCard: React.FC<FenceCardProps> = ({
 
   const activeItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return rawItems;
-    return rawItems.filter((i) => i.name.toLowerCase().includes(q));
-  }, [rawItems, searchQuery]);
+    const filtered = q
+      ? rawItems.filter((i) => i.name.toLowerCase().includes(q))
+      : rawItems;
+    const shouldSortDynamic =
+      sortBy !== "manual" &&
+      (autoSort || Boolean(activeTab?.mapped_path) || isBrowsingSubfolder);
+    return shouldSortDynamic
+      ? sortDesktopItems(filtered, sortBy, sortOrder, sortDirsFirst)
+      : filtered;
+  }, [
+    rawItems,
+    searchQuery,
+    sortBy,
+    sortOrder,
+    sortDirsFirst,
+    autoSort,
+    activeTab?.mapped_path,
+    isBrowsingSubfolder,
+  ]);
 
   const startRename = useCallback((item: DesktopItem) => {
     if (renameDelayTimerRef.current !== null) {
@@ -313,23 +363,49 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     };
   }, [renamingPath]);
 
-  // F2 keyboard shortcut to rename currently selected item in this fence
+  // F2 to rename single selected item; Ctrl+A to select all items in active fence
   useEffect(() => {
-    if (!selectedItemPath || renamingPath) return;
-    const matched = activeItems.find((i) => i.path === selectedItemPath);
-    if (!matched) return;
+    if (renamingPath || fence.collapsed) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "F2") {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag === "INPUT" || tag === "TEXTAREA") return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable) {
+        return;
+      }
+
+      if (e.key === "F2" && selectedPaths.length === 1) {
+        const matched = activeItems.find((i) => i.path === selectedPaths[0]);
+        if (matched) {
+          e.preventDefault();
+          startRename(matched);
+        }
+        return;
+      }
+
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "a" &&
+        isActiveFence &&
+        activeItems.length > 0
+      ) {
         e.preventDefault();
-        startRename(matched);
+        const allPaths = activeItems.map((i) => i.path);
+        onSelectItems(fence.id, allPaths, allPaths[0] ?? null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedItemPath, renamingPath, activeItems, startRename]);
+  }, [
+    selectedPaths,
+    renamingPath,
+    fence.collapsed,
+    fence.id,
+    isActiveFence,
+    activeItems,
+    startRename,
+    onSelectItems,
+  ]);
 
   const cancelRename = useCallback(() => {
     setRenamingPath(null);
@@ -396,19 +472,53 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     }
 
     const now = Date.now();
-    const isAlreadySelected = selectedItemPath === item.path;
+    const isCtrl = e.ctrlKey || e.metaKey;
+    const isShift = e.shiftKey;
 
-    if (!isAlreadySelected) {
-      if (renameDelayTimerRef.current !== null) {
-        window.clearTimeout(renameDelayTimerRef.current);
-        renameDelayTimerRef.current = null;
+    if (renameDelayTimerRef.current !== null) {
+      window.clearTimeout(renameDelayTimerRef.current);
+      renameDelayTimerRef.current = null;
+    }
+
+    if (isShift) {
+      const targetIdx = activeItems.findIndex((i) => i.path === item.path);
+      const anchorIdx = selectionAnchorPath
+        ? activeItems.findIndex((i) => i.path === selectionAnchorPath)
+        : -1;
+      const fromIdx = anchorIdx >= 0 ? anchorIdx : 0;
+      if (targetIdx >= 0) {
+        const start = Math.min(fromIdx, targetIdx);
+        const end = Math.max(fromIdx, targetIdx);
+        const rangePaths = activeItems.slice(start, end + 1).map((i) => i.path);
+        onSelectItems(
+          fence.id,
+          rangePaths,
+          selectionAnchorPath ?? activeItems[fromIdx]?.path ?? item.path
+        );
       }
-      onSelectItem(fence.id, item.path);
+      return;
+    }
+
+    if (isCtrl) {
+      const exists = selectedPathSet.has(item.path);
+      const next = exists
+        ? selectedPaths.filter((p) => p !== item.path)
+        : [...selectedPaths, item.path];
+      onSelectItems(fence.id, next, item.path);
       lastSelectedRef.current = { path: item.path, at: now };
       return;
     }
 
-    // Only clicking on the filename text of an already-selected item enters rename
+    const isSoleSelected =
+      selectedPaths.length === 1 && selectedPaths[0] === item.path;
+
+    if (!isSoleSelected) {
+      onSelectItems(fence.id, [item.path], item.path);
+      lastSelectedRef.current = { path: item.path, at: now };
+      return;
+    }
+
+    // Only clicking on the filename text of an already sole-selected item enters rename
     const clickedLabel = Boolean(
       (e.target as HTMLElement | null)?.closest(".item-name, .list-item-name")
     );
@@ -417,14 +527,93 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     const last = lastSelectedRef.current;
     const elapsed = last && last.path === item.path ? now - last.at : 999;
     if (elapsed > 350) {
-      if (renameDelayTimerRef.current !== null) {
-        window.clearTimeout(renameDelayTimerRef.current);
-      }
       renameDelayTimerRef.current = window.setTimeout(() => {
         renameDelayTimerRef.current = null;
         startRename(item);
       }, 260);
     }
+  };
+
+  const handleBodyMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || renamingPath) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        ".desktop-item, .desktop-list-item, .item-rename-input, button, input"
+      )
+    ) {
+      return;
+    }
+    const bodyEl = bodyRef.current;
+    if (!bodyEl) return;
+
+    onActivateFence(fence.id);
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const bodyRect = bodyEl.getBoundingClientRect();
+    const startRelX = startClientX - bodyRect.left + bodyEl.scrollLeft;
+    const startRelY = startClientY - bodyRect.top + bodyEl.scrollTop;
+    const additive = e.ctrlKey || e.metaKey;
+    const baseSelection = additive ? [...selectedPaths] : [];
+    let activeMarquee = false;
+
+    const onMouseMove = (ev: MouseEvent) => {
+      const dist = Math.hypot(
+        ev.clientX - startClientX,
+        ev.clientY - startClientY
+      );
+      if (!activeMarquee && dist < 5) return;
+      activeMarquee = true;
+
+      const curRect = bodyEl.getBoundingClientRect();
+      const curRelX = ev.clientX - curRect.left + bodyEl.scrollLeft;
+      const curRelY = ev.clientY - curRect.top + bodyEl.scrollTop;
+
+      const left = Math.min(startRelX, curRelX);
+      const top = Math.min(startRelY, curRelY);
+      const width = Math.abs(curRelX - startRelX);
+      const height = Math.abs(curRelY - startRelY);
+      setMarqueeRect({ left, top, width, height });
+
+      const selLeft = Math.min(startClientX, ev.clientX);
+      const selRight = Math.max(startClientX, ev.clientX);
+      const selTop = Math.min(startClientY, ev.clientY);
+      const selBottom = Math.max(startClientY, ev.clientY);
+
+      const hitPaths: string[] = [];
+      const nodes = bodyEl.querySelectorAll<HTMLElement>(
+        "[data-selectable-path]"
+      );
+      nodes.forEach((node) => {
+        const r = node.getBoundingClientRect();
+        if (
+          r.right >= selLeft &&
+          r.left <= selRight &&
+          r.bottom >= selTop &&
+          r.top <= selBottom
+        ) {
+          const p = node.dataset.selectablePath;
+          if (p) hitPaths.push(p);
+        }
+      });
+
+      const merged = additive
+        ? Array.from(new Set([...baseSelection, ...hitPaths]))
+        : hitPaths;
+      onSelectItems(fence.id, merged, merged[0] ?? null);
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      if (activeMarquee) {
+        marqueeJustEndedRef.current = true;
+        setMarqueeRect(null);
+      }
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
   };
 
   const handleItemDoubleClick = (e: React.MouseEvent, item: DesktopItem) => {
@@ -438,7 +627,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     if (item.is_dir && activeTab) {
       // Drill down into folder right inside this fence card!
       setSearchQuery("");
-      onSelectItem(fence.id, null);
+      onSelectItems(fence.id, [], null);
       setBrowseStacks((prev) => ({
         ...prev,
         [activeTab.id]: [
@@ -454,7 +643,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
 
   const handleNavigateBack = () => {
     if (!activeTab) return;
-    onSelectItem(fence.id, null);
+    onSelectItems(fence.id, [], null);
     setBrowseStacks((prev) => {
       const stack = prev[activeTab.id] ?? [];
       if (stack.length === 0) return prev;
@@ -464,7 +653,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
 
   const handleNavigateCrumb = (index: number) => {
     if (!activeTab) return;
-    onSelectItem(fence.id, null);
+    onSelectItems(fence.id, [], null);
     setBrowseStacks((prev) => {
       const stack = prev[activeTab.id] ?? [];
       return {
@@ -621,24 +810,60 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     });
   };
 
-  const handleSortActiveTab = () => {
-    if (!activeTab || activeTab.mapped_path || isBrowsingSubfolder) return;
-    const nameByPath = new Map(rawItems.map((i) => [i.path, i.name.toLowerCase()]));
-    const nextAsc = !sortAsc;
-    setSortAsc(nextAsc);
+  const applySort = (
+    nextSortBy: SortBy,
+    nextOrder: SortOrder,
+    nextDirsFirst: boolean,
+    nextAutoSort: boolean
+  ) => {
+    const resolvedSortBy: SortBy =
+      nextAutoSort && nextSortBy === "manual" ? "name" : nextSortBy;
 
-    const sortedPaths = [...activeTab.item_paths].sort((a, b) => {
-      const na = nameByPath.get(a) ?? a.toLowerCase();
-      const nb = nameByPath.get(b) ?? b.toLowerCase();
-      return nextAsc ? na.localeCompare(nb, "zh-CN") : nb.localeCompare(na, "zh-CN");
-    });
+    let nextTabs = fence.tabs;
+    if (
+      !nextAutoSort &&
+      activeTab &&
+      !activeTab.mapped_path &&
+      !isBrowsingSubfolder &&
+      resolvedSortBy !== "manual"
+    ) {
+      const itemByPath = new Map(rawItems.map((i) => [i.path, i]));
+      const orderedItems = sortDesktopItems(
+        rawItems,
+        resolvedSortBy,
+        nextOrder,
+        nextDirsFirst
+      );
+      const orderedSet = new Set(orderedItems.map((i) => i.path));
+      const remainingPaths = activeTab.item_paths.filter(
+        (p) => !orderedSet.has(p) && !itemByPath.has(p)
+      );
+      const sortedPaths = [
+        ...orderedItems.map((i) => i.path),
+        ...remainingPaths,
+      ];
+      nextTabs = fence.tabs.map((t) =>
+        t.id === activeTab.id ? { ...t, item_paths: sortedPaths } : t
+      );
+    }
 
     onUpdate({
       ...fence,
-      tabs: fence.tabs.map((t) =>
-        t.id === activeTab.id ? { ...t, item_paths: sortedPaths } : t
-      ),
+      tabs: nextTabs,
+      sort_by: resolvedSortBy,
+      sort_order: nextOrder,
+      sort_dirs_first: nextDirsFirst,
+      auto_sort: nextAutoSort,
     });
+
+    if (resolvedSortBy !== "manual") {
+      showToast(
+        `${getSortLabel(resolvedSortBy, nextOrder)}${nextAutoSort ? " · 自动" : ""}`,
+        1400
+      );
+    } else {
+      showToast("已恢复手动排序", 1200);
+    }
   };
 
   const commitRename = () => {
@@ -943,10 +1168,16 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       {!fence.collapsed && (
         <>
           <div
+            ref={bodyRef}
             className="fence-body"
+            onMouseDown={handleBodyMouseDown}
             onClick={() => {
+              if (marqueeJustEndedRef.current) {
+                marqueeJustEndedRef.current = false;
+                return;
+              }
               if (!renamingPath) {
-                onSelectItem(fence.id, null);
+                onSelectItems(fence.id, [], null);
               }
             }}
             onContextMenu={(e) => {
@@ -954,7 +1185,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
               e.preventDefault();
               e.stopPropagation();
               onActivateFence(fence.id);
-              onSelectItem(fence.id, null);
+              onSelectItems(fence.id, [], null);
               onOpenBodyMenu(
                 e.clientX,
                 e.clientY,
@@ -964,6 +1195,17 @@ export const FenceCard: React.FC<FenceCardProps> = ({
               );
             }}
           >
+            {marqueeRect && (
+              <div
+                className="marquee-box"
+                style={{
+                  left: marqueeRect.left,
+                  top: marqueeRect.top,
+                  width: marqueeRect.width,
+                  height: marqueeRect.height,
+                }}
+              />
+            )}
             {browseLoading ? (
               <div className="fence-empty">正在读取文件夹...</div>
             ) : activeItems.length === 0 ? (
@@ -977,14 +1219,14 @@ export const FenceCard: React.FC<FenceCardProps> = ({
             ) : viewMode === "grid" ? (
               <div className="items-grid">
                 {activeItems.map((item) => {
-                  const isDraggingSelf = draggingItemPath === item.path;
+                  const isDraggingSelf = draggingPathSet.has(item.path);
                   const isDropIntoDir =
                     hoverDropIntoDirPath === item.path && !isDraggingSelf;
                   const isDropTarget =
                     hoverTargetItemPath === item.path &&
                     !isDraggingSelf &&
                     !isDropIntoDir;
-                  const isSelected = selectedItemPath === item.path;
+                  const isSelected = selectedPathSet.has(item.path);
                   const isRenaming = renamingPath === item.path;
                   return (
                     <div
@@ -998,6 +1240,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                           ? "item-drag-over"
                           : ""
                       } ${isDraggingSelf ? "item-dragging" : ""}`}
+                      data-selectable-path={item.path}
                       data-item-layout="grid"
                       data-item-path={
                         !isBrowsingSubfolder ? item.path : undefined
@@ -1021,9 +1264,17 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                         const isFromFolder = Boolean(
                           activeTab.mapped_path || isBrowsingSubfolder
                         );
+                        const dragItems =
+                          selectedPathSet.has(item.path) &&
+                          selectedPaths.length > 1
+                            ? activeItems.filter((it) =>
+                                selectedPathSet.has(it.path)
+                              )
+                            : [item];
                         onStartPointerDrag(
                           e,
                           item,
+                          dragItems,
                           fence.id,
                           activeTab.id,
                           isFromFolder
@@ -1035,7 +1286,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                         if (!activeTab) return;
                         e.preventDefault();
                         e.stopPropagation();
-                        onSelectItem(fence.id, item.path);
+                        if (!selectedPathSet.has(item.path)) {
+                          onSelectItems(fence.id, [item.path], item.path);
+                        }
                         onContextMenuItem(
                           e.clientX,
                           e.clientY,
@@ -1109,14 +1362,14 @@ export const FenceCard: React.FC<FenceCardProps> = ({
             ) : (
               <div className="items-list">
                 {activeItems.map((item) => {
-                  const isDraggingSelf = draggingItemPath === item.path;
+                  const isDraggingSelf = draggingPathSet.has(item.path);
                   const isDropIntoDir =
                     hoverDropIntoDirPath === item.path && !isDraggingSelf;
                   const isDropTarget =
                     hoverTargetItemPath === item.path &&
                     !isDraggingSelf &&
                     !isDropIntoDir;
-                  const isSelected = selectedItemPath === item.path;
+                  const isSelected = selectedPathSet.has(item.path);
                   const isRenaming = renamingPath === item.path;
                   return (
                     <div
@@ -1130,6 +1383,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                           ? "list-item-drag-over"
                           : ""
                       } ${isDraggingSelf ? "item-dragging" : ""}`}
+                      data-selectable-path={item.path}
                       data-item-layout="list"
                       data-item-path={
                         !isBrowsingSubfolder ? item.path : undefined
@@ -1153,9 +1407,17 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                         const isFromFolder = Boolean(
                           activeTab.mapped_path || isBrowsingSubfolder
                         );
+                        const dragItems =
+                          selectedPathSet.has(item.path) &&
+                          selectedPaths.length > 1
+                            ? activeItems.filter((it) =>
+                                selectedPathSet.has(it.path)
+                              )
+                            : [item];
                         onStartPointerDrag(
                           e,
                           item,
+                          dragItems,
                           fence.id,
                           activeTab.id,
                           isFromFolder
@@ -1167,7 +1429,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                         if (!activeTab) return;
                         e.preventDefault();
                         e.stopPropagation();
-                        onSelectItem(fence.id, item.path);
+                        if (!selectedPathSet.has(item.path)) {
+                          onSelectItems(fence.id, [item.path], item.path);
+                        }
                         onContextMenuItem(
                           e.clientX,
                           e.clientY,
@@ -1231,23 +1495,133 @@ export const FenceCard: React.FC<FenceCardProps> = ({
           </div>
 
           {/* Subtle Bottom Footer Bar */}
-          {(!hideControls || statusToast !== null) && (
+          {(!hideControls || statusToast !== null || selectedPaths.length > 1) && (
             <div className="fence-footer">
               <div className="fence-footer-left">
-                {statusToast !== null && (
+                {statusToast !== null ? (
                   <span className="icon-size-toast">{statusToast}</span>
-                )}
+                ) : selectedPaths.length > 1 ? (
+                  <span className="icon-size-toast">
+                    已选 {selectedPaths.length} 项
+                  </span>
+                ) : null}
               </div>
               {!hideControls && (
                 <div className="fence-footer-right">
-                  {activeTab && !activeTab.mapped_path && !isBrowsingSubfolder && (
-                    <button
-                      className="footer-icon-btn"
-                      title="按名称排序"
-                      onClick={handleSortActiveTab}
+                  {activeTab && (
+                    <div
+                      className="sort-popover-anchor"
+                      onClick={(e) => e.stopPropagation()}
                     >
-                      <ArrowUpDown size={13} />
-                    </button>
+                      <button
+                        className={`footer-icon-btn ${
+                          autoSort && sortBy !== "manual" ? "active" : ""
+                        }`}
+                        title={
+                          sortBy !== "manual"
+                            ? `${getSortLabel(sortBy, sortOrder)}${
+                                autoSort ? "（持续自动排序）" : ""
+                              }`
+                            : "排序方式"
+                        }
+                        onClick={() => {
+                          setShowThemePicker(false);
+                          setShowSortMenu((v) => !v);
+                        }}
+                      >
+                        <ArrowUpDown size={13} />
+                      </button>
+
+                      {showSortMenu && (
+                        <div className="sort-popover">
+                          <div className="sort-popover-title">排序方式</div>
+                          {SORT_OPTIONS.map((opt) => {
+                            const active = sortBy === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                className={`sort-popover-item ${
+                                  active ? "active" : ""
+                                }`}
+                                onClick={() => {
+                                  const nextOrder: SortOrder =
+                                    active && sortOrder === "asc"
+                                      ? "desc"
+                                      : "asc";
+                                  applySort(
+                                    opt.value,
+                                    nextOrder,
+                                    sortDirsFirst,
+                                    autoSort
+                                  );
+                                  setShowSortMenu(false);
+                                }}
+                              >
+                                <span>按{opt.label}</span>
+                                <span className="sort-popover-meta">
+                                  {active
+                                    ? sortOrder === "asc"
+                                      ? "↑ 升序"
+                                      : "↓ 降序"
+                                    : ""}
+                                </span>
+                              </button>
+                            );
+                          })}
+                          <div className="sort-popover-sep" />
+                          <button
+                            className="sort-popover-item"
+                            onClick={() =>
+                              applySort(
+                                sortBy === "manual" ? "name" : sortBy,
+                                sortOrder === "asc" ? "desc" : "asc",
+                                sortDirsFirst,
+                                autoSort
+                              )
+                            }
+                          >
+                            <span>排序方向</span>
+                            <span className="sort-popover-meta">
+                              {sortOrder === "asc" ? "↑ 升序" : "↓ 降序"}
+                            </span>
+                          </button>
+                          <button
+                            className="sort-popover-item"
+                            onClick={() =>
+                              applySort(
+                                sortBy,
+                                sortOrder,
+                                !sortDirsFirst,
+                                autoSort
+                              )
+                            }
+                          >
+                            <span>文件夹置顶</span>
+                            <span className="sort-popover-check">
+                              {sortDirsFirst && <Check size={12} />}
+                            </span>
+                          </button>
+                          {!activeTab.mapped_path && !isBrowsingSubfolder && (
+                            <button
+                              className="sort-popover-item"
+                              onClick={() =>
+                                applySort(
+                                  sortBy,
+                                  sortOrder,
+                                  sortDirsFirst,
+                                  !autoSort
+                                )
+                              }
+                            >
+                              <span>持续自动排序</span>
+                              <span className="sort-popover-check">
+                                {autoSort && <Check size={12} />}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   )}
                   <button
                     className="footer-icon-btn"
