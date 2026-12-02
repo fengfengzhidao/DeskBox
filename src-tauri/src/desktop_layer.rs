@@ -38,6 +38,7 @@ pub struct HitTestState {
     pub modal_open: Arc<Mutex<bool>>,
     pub click_through_enabled: Arc<Mutex<bool>>,
     pub always_on_bottom: Arc<Mutex<bool>>,
+    pub native_drag_active: Arc<AtomicBool>,
 }
 
 static DOUBLE_CLICK_HIDE_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -574,55 +575,73 @@ mod win32_impl {
     ) -> windows::Win32::Foundation::LRESULT {
         use windows::Win32::UI::WindowsAndMessaging::{
             CallNextHookEx, GetClassNameW, SendMessageW, WindowFromPoint, MSLLHOOKSTRUCT,
-            WM_LBUTTONUP,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
         };
         const LVM_GETSELECTEDCOUNT: u32 = 0x1032;
 
-        if code >= 0
-            && wparam.0 as u32 == WM_LBUTTONUP
-            && DOUBLE_CLICK_HIDE_ENABLED.load(Ordering::Relaxed)
-        {
-            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let pt = info.pt;
-            let hwnd_under = WindowFromPoint(pt);
-            if !hwnd_under.0.is_null() {
-                let mut cls_buf = [0u16; 64];
-                let len = GetClassNameW(hwnd_under, &mut cls_buf) as usize;
-                let cls_name = String::from_utf16_lossy(&cls_buf[..len]);
+        if code >= 0 {
+            let msg = wparam.0 as u32;
+            if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let hwnd_under = WindowFromPoint(info.pt);
+                if !hwnd_under.0.is_null() {
+                    let mut cls_buf = [0u16; 64];
+                    let len = GetClassNameW(hwnd_under, &mut cls_buf) as usize;
+                    let cls_name = String::from_utf16_lossy(&cls_buf[..len]);
+                    if matches!(
+                        cls_name.as_str(),
+                        "SysListView32" | "SHELLDLL_DefView" | "WorkerW" | "Progman"
+                    ) {
+                        if let Some(app) = HOOK_APP_HANDLE.get() {
+                            let _ = app.emit("desktop-clicked", ());
+                        }
+                    }
+                }
+            } else if msg == WM_LBUTTONUP
+                && DOUBLE_CLICK_HIDE_ENABLED.load(Ordering::Relaxed)
+            {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let pt = info.pt;
+                let hwnd_under = WindowFromPoint(pt);
+                if !hwnd_under.0.is_null() {
+                    let mut cls_buf = [0u16; 64];
+                    let len = GetClassNameW(hwnd_under, &mut cls_buf) as usize;
+                    let cls_name = String::from_utf16_lossy(&cls_buf[..len]);
 
-                let is_blank_desktop = if cls_name == "SysListView32" {
-                    // Only treat as blank desktop click when no native icon is selected
-                    SendMessageW(
-                        hwnd_under,
-                        LVM_GETSELECTEDCOUNT,
-                        windows::Win32::Foundation::WPARAM(0),
-                        LPARAM(0),
-                    )
-                    .0 == 0
-                } else {
-                    cls_name == "SHELLDLL_DefView"
-                        || cls_name == "WorkerW"
-                        || cls_name == "Progman"
-                };
+                    let is_blank_desktop = if cls_name == "SysListView32" {
+                        // Only treat as blank desktop click when no native icon is selected
+                        SendMessageW(
+                            hwnd_under,
+                            LVM_GETSELECTEDCOUNT,
+                            windows::Win32::Foundation::WPARAM(0),
+                            LPARAM(0),
+                        )
+                        .0 == 0
+                    } else {
+                        cls_name == "SHELLDLL_DefView"
+                            || cls_name == "WorkerW"
+                            || cls_name == "Progman"
+                    };
 
-                if is_blank_desktop {
-                    let lock = LAST_DESKTOP_CLICK.get_or_init(|| Mutex::new(None));
-                    if let Ok(mut guard) = lock.lock() {
-                        let now = Instant::now();
-                        if let Some((prev_time, px, py)) = *guard {
-                            if now.duration_since(prev_time) <= Duration::from_millis(450)
-                                && (pt.x - px).abs() <= 8
-                                && (pt.y - py).abs() <= 8
-                            {
-                                *guard = None;
-                                if let Some(app) = HOOK_APP_HANDLE.get() {
-                                    let _ = app.emit("double-click-desktop-toggle", ());
+                    if is_blank_desktop {
+                        let lock = LAST_DESKTOP_CLICK.get_or_init(|| Mutex::new(None));
+                        if let Ok(mut guard) = lock.lock() {
+                            let now = Instant::now();
+                            if let Some((prev_time, px, py)) = *guard {
+                                if now.duration_since(prev_time) <= Duration::from_millis(450)
+                                    && (pt.x - px).abs() <= 8
+                                    && (pt.y - py).abs() <= 8
+                                {
+                                    *guard = None;
+                                    if let Some(app) = HOOK_APP_HANDLE.get() {
+                                        let _ = app.emit("double-click-desktop-toggle", ());
+                                    }
+                                } else {
+                                    *guard = Some((now, pt.x, pt.y));
                                 }
                             } else {
                                 *guard = Some((now, pt.x, pt.y));
                             }
-                        } else {
-                            *guard = Some((now, pt.x, pt.y));
                         }
                     }
                 }
@@ -676,6 +695,7 @@ pub fn init_desktop_layer(
     let rects = Arc::clone(&state.rects);
     let modal_open = Arc::clone(&state.modal_open);
     let enabled = Arc::clone(&state.click_through_enabled);
+    let native_drag_active = Arc::clone(&state.native_drag_active);
     #[cfg(windows)]
     let bottom_flag = Arc::clone(&state.always_on_bottom);
     #[cfg(windows)]
@@ -740,6 +760,14 @@ pub fn init_desktop_layer(
                         }
                     }
                 }
+            }
+
+            if native_drag_active.load(Ordering::Acquire) {
+                if last_ignored != Some(true) {
+                    let _ = window.set_ignore_cursor_events(true);
+                    last_ignored = Some(true);
+                }
+                continue;
             }
 
             let is_enabled = *enabled.lock().unwrap_or_else(|e| e.into_inner());

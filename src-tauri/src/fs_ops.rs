@@ -754,11 +754,34 @@ fn restore_to_desktop_with_dirs(
     Ok(dest.to_string_lossy().to_string())
 }
 
+pub fn get_cursor_screen_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            return Some((pt.x, pt.y));
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(windows)]
-fn position_desktop_icon_at_point(dest_path: PathBuf, target_x: i32, target_y: i32) {
+fn position_desktop_icons_at_point(dest_paths: Vec<PathBuf>, drop_x: i32, drop_y: i32) {
+    if dest_paths.is_empty() {
+        return;
+    }
     std::thread::spawn(move || {
         use windows::core::{Interface, PCWSTR, VARIANT};
         use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
         use windows::Win32::System::Com::{
             CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider,
             CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
@@ -773,14 +796,44 @@ fn position_desktop_icon_at_point(dest_path: PathBuf, target_x: i32, target_y: i
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-            let wide_path: Vec<u16> = dest_path
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            // Determine the work area of the monitor containing the drop point
+            let mut work_left = 0i32;
+            let mut work_top = 0i32;
+            let mut work_right = 1920i32;
+            let mut work_bottom = 1040i32;
+            let hmon = MonitorFromPoint(POINT { x: drop_x, y: drop_y }, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_invalid() {
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    work_left = mi.rcWork.left;
+                    work_top = mi.rcWork.top;
+                    work_right = mi.rcWork.right;
+                    work_bottom = mi.rcWork.bottom;
+                }
+            }
 
-            // Retry briefly to give Windows Explorer time to register the restored item in its view
-            for delay_ms in [60u64, 160u64, 300u64] {
+            let mut pending: Vec<(Vec<u16>, usize)> = dest_paths
+                .into_iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    let wide: Vec<u16> = p
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    (wide, idx)
+                })
+                .collect();
+            let total_count = pending.len();
+
+            // Retry briefly to give Windows Explorer time to register all restored items in its view
+            for delay_ms in [60u64, 160u64, 300u64, 500u64] {
+                if pending.is_empty() {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(delay_ms));
 
                 let Ok(shell_windows): Result<IShellWindows, _> =
@@ -815,33 +868,81 @@ fn position_desktop_icon_at_point(dest_path: PathBuf, target_x: i32, target_y: i
                     continue;
                 };
 
-                let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-                if SHParseDisplayName(PCWSTR(wide_path.as_ptr()), None, &mut pidl, 0, None).is_ok()
-                    && !pidl.is_null()
+                // Query actual desktop grid spacing so multiple icons sit neatly side-by-side without overlapping
+                let mut spacing = POINT::default();
+                let (step_x, step_y) = if folder_view.GetSpacing(&mut spacing).is_ok()
+                    && spacing.x >= 48
+                    && spacing.y >= 48
                 {
-                    let child_pidl = ILFindLastID(pidl) as *const ITEMIDLIST;
+                    (spacing.x, spacing.y)
+                } else {
+                    (96, 100)
+                };
+
+                let max_rows_on_screen = ((work_bottom - work_top) / step_y).max(1);
+                let rows_per_col = ((total_count as f64).sqrt().ceil() as i32)
+                    .max(1)
+                    .min(max_rows_on_screen);
+                let cols = ((total_count as i32) + rows_per_col - 1) / rows_per_col;
+                let cluster_w = cols * step_x;
+                let cluster_h = (total_count as i32).min(rows_per_col) * step_y;
+
+                let base_x = (drop_x - step_x / 2)
+                    .min(work_right - cluster_w)
+                    .max(work_left);
+                let base_y = (drop_y - step_y / 2)
+                    .min(work_bottom - cluster_h)
+                    .max(work_top);
+
+                let mut still_pending = Vec::new();
+                for (wide_path, idx) in pending {
+                    let col = (idx as i32) / rows_per_col;
+                    let row = (idx as i32) % rows_per_col;
                     let pt = POINT {
-                        x: target_x,
-                        y: target_y,
+                        x: (base_x + col * step_x).clamp(work_left, (work_right - step_x).max(work_left)),
+                        y: (base_y + row * step_y).clamp(work_top, (work_bottom - step_y).max(work_top)),
                     };
-                    let ok = folder_view
-                        .SelectAndPositionItems(
-                            1,
-                            &child_pidl,
-                            Some(&pt),
-                            SVSI_POSITIONITEM.0 as u32,
-                        )
-                        .is_ok();
-                    CoTaskMemFree(Some(pidl as *const _));
-                    if ok {
-                        break;
+
+                    let mut positioned = false;
+                    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                    if SHParseDisplayName(PCWSTR(wide_path.as_ptr()), None, &mut pidl, 0, None)
+                        .is_ok()
+                        && !pidl.is_null()
+                    {
+                        let child_pidl = ILFindLastID(pidl) as *const ITEMIDLIST;
+                        positioned = folder_view
+                            .SelectAndPositionItems(
+                                1,
+                                &child_pidl,
+                                Some(&pt),
+                                SVSI_POSITIONITEM.0 as u32,
+                            )
+                            .is_ok();
+                        CoTaskMemFree(Some(pidl as *const _));
+                    }
+
+                    if !positioned {
+                        still_pending.push((wide_path, idx));
                     }
                 }
+                pending = still_pending;
             }
 
             CoUninitialize();
         }
     });
+}
+
+pub fn position_desktop_icons(paths: &[String], x: i32, y: i32) {
+    #[cfg(windows)]
+    {
+        let dest_paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        position_desktop_icons_at_point(dest_paths, x, y);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (paths, x, y);
+    }
 }
 
 /// Restore a vaulted file/folder back to the user's Desktop.
@@ -853,14 +954,7 @@ pub fn restore_to_desktop(
 ) -> Result<String, String> {
     #[cfg(windows)]
     let drop_pt = if at_cursor {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt).is_ok() } {
-            Some((pt.x, pt.y))
-        } else {
-            None
-        }
+        get_cursor_screen_pos()
     } else {
         None
     };
@@ -873,8 +967,7 @@ pub fn restore_to_desktop(
 
     #[cfg(windows)]
     if let Some((x, y)) = drop_pt {
-        // Center icon roughly on cursor drop point
-        position_desktop_icon_at_point(PathBuf::from(&restored), (x - 32).max(0), (y - 32).max(0));
+        position_desktop_icons_at_point(vec![PathBuf::from(&restored)], x, y);
     }
 
     Ok(restored)
@@ -1230,14 +1323,7 @@ pub fn move_item_to_desktop(
 ) -> Result<String, String> {
     #[cfg(windows)]
     let drop_pt = if at_cursor {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt).is_ok() } {
-            Some((pt.x, pt.y))
-        } else {
-            None
-        }
+        get_cursor_screen_pos()
     } else {
         None
     };
@@ -1250,7 +1336,7 @@ pub fn move_item_to_desktop(
 
     #[cfg(windows)]
     if let Some((x, y)) = drop_pt {
-        position_desktop_icon_at_point(PathBuf::from(&moved), (x - 32).max(0), (y - 32).max(0));
+        position_desktop_icons_at_point(vec![PathBuf::from(&moved)], x, y);
     }
 
     Ok(moved)

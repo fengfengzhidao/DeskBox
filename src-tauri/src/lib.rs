@@ -1,11 +1,13 @@
 mod desktop_layer;
 mod fs_ops;
+mod native_drag;
 mod rules;
 mod shell_menu;
 mod updater;
 
 use desktop_layer::{HitRect, HitTestState, OverlayBounds};
 use fs_ops::{DesktopItem, FsWatcherState};
+use native_drag::NativeDragResult;
 use rules::AppConfig;
 use updater::UpdateInfo;
 use std::path::PathBuf;
@@ -56,6 +58,26 @@ fn restore_to_desktop(
     at_cursor: Option<bool>,
 ) -> Result<String, String> {
     fs_ops::restore_to_desktop(&app, &path, at_cursor.unwrap_or(false))
+}
+
+#[tauri::command]
+fn get_cursor_screen_pos() -> Option<(i32, i32)> {
+    fs_ops::get_cursor_screen_pos()
+}
+
+#[tauri::command]
+fn position_desktop_icons(paths: Vec<String>, x: i32, y: i32) {
+    fs_ops::position_desktop_icons(&paths, x, y);
+}
+
+#[tauri::command]
+async fn start_native_file_drag(
+    app: AppHandle,
+    paths: Vec<String>,
+) -> Result<NativeDragResult, String> {
+    tauri::async_runtime::spawn_blocking(move || native_drag::start_native_file_drag(&app, paths))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -239,9 +261,14 @@ fn update_hit_rects(rects: Vec<HitRect>, state: State<HitTestState>) {
 }
 
 #[tauri::command]
-fn set_modal_open(open: bool, state: State<HitTestState>) {
+fn set_modal_open(app: AppHandle, open: bool, state: State<HitTestState>) {
     if let Ok(mut guard) = state.modal_open.lock() {
         *guard = open;
+    }
+    if open && !state.native_drag_active.load(std::sync::atomic::Ordering::Acquire) {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.set_ignore_cursor_events(false);
+        }
     }
 }
 
@@ -438,6 +465,9 @@ pub fn run() {
             open_item,
             stash_desktop_file,
             restore_to_desktop,
+            get_cursor_screen_pos,
+            position_desktop_icons,
+            start_native_file_drag,
             restore_all_vault_files,
             delete_file_to_recycle_bin,
             move_item_to_folder,

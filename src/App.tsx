@@ -125,6 +125,7 @@ export const App: React.FC = () => {
   const restoredIgnoreSet = useRef<Set<string>>(new Set());
   // Prevent fs-watcher refresh from racing with an active drop/stash operation
   const isDroppingRef = useRef<boolean>(false);
+  const isNativeMenuOpenRef = useRef<boolean>(false);
   const autoOrganizeTimerRef = useRef<number | null>(null);
 
   const persistConfig = useCallback((next: AppConfig) => {
@@ -165,7 +166,7 @@ export const App: React.FC = () => {
     (fenceId: string, paths: string[], anchorPath?: string | null) => {
       setActiveFenceId(fenceId);
       if (paths.length === 0) {
-        setSelection((prev) => (prev?.fenceId === fenceId ? null : prev));
+        setSelection(null);
       } else {
         setSelection({
           fenceId,
@@ -835,6 +836,17 @@ export const App: React.FC = () => {
       runAutoOrganize(true);
     });
 
+    const unlistenDesktopClick = listen("desktop-clicked", () => {
+      setSelection(null);
+    });
+
+    const onWindowBlur = () => {
+      if (!isNativeMenuOpenRef.current) {
+        setSelection(null);
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
+
     const unlistenDblClick = listen("double-click-desktop-toggle", () => {
       const latest = configRef.current;
       if (!latest || !(latest.double_click_hide_desktop ?? true)) return;
@@ -869,8 +881,10 @@ export const App: React.FC = () => {
       unlistenCfg.then((u) => u());
       unlistenFs.then((u) => u());
       unlistenOrganize.then((u) => u());
+      unlistenDesktopClick.then((u) => u());
       unlistenDblClick.then((u) => u());
       unlistenMoveProgress.then((u) => u());
+      window.removeEventListener("blur", onWindowBlur);
       if (moveProgressTimerRef.current !== null) {
         window.clearTimeout(moveProgressTimerRef.current);
       }
@@ -1266,6 +1280,10 @@ export const App: React.FC = () => {
     const startY = e.clientY;
     let started = false;
 
+    // Immediately lock overlay cursor capture on mousedown so fast drags across a fence border
+    // never lose mousemove events before handoff to Windows native OLE drag.
+    invoke("set_modal_open", { open: true }).catch(console.error);
+
     const inspectPoint = (cx: number, cy: number) => {
       const els = document.elementsFromPoint(cx, cy);
       let hoverItemPath: string | null = null;
@@ -1349,7 +1367,11 @@ export const App: React.FC = () => {
       };
     };
 
-    const isPointInsideAnyFence = (cx: number, cy: number): boolean => {
+    const isPointInsideAnyFence = (
+      cx: number,
+      cy: number,
+      margin = 0
+    ): boolean => {
       const cfg = configRef.current;
       if (!cfg) return false;
       const bounds = overlayBoundsRef.current;
@@ -1363,16 +1385,158 @@ export const App: React.FC = () => {
         );
         const w = f.width * scale;
         const h = (f.collapsed ? 40 : f.height) * scale;
-        return vx >= f.x && vx <= f.x + w && vy >= f.y && vy <= f.y + h;
+        return (
+          vx >= f.x - margin &&
+          vx <= f.x + w + margin &&
+          vy >= f.y - margin &&
+          vy <= f.y + h + margin
+        );
       });
     };
 
+    const isNearOtherFence = (
+      cx: number,
+      cy: number,
+      excludeFenceId: string,
+      radius: number
+    ): boolean => {
+      const cfg = configRef.current;
+      if (!cfg) return false;
+      const bounds = overlayBoundsRef.current;
+      const vx = cx + bounds.origin_x;
+      const vy = cy + bounds.origin_y;
+      return cfg.fences.some((f) => {
+        if (f.id === excludeFenceId) return false;
+        const scale = getFenceRenderScale(
+          f,
+          bounds.monitors,
+          bounds.window_scale
+        );
+        const w = f.width * scale;
+        const h = (f.collapsed ? 40 : f.height) * scale;
+        return (
+          vx >= f.x - radius &&
+          vx <= f.x + w + radius &&
+          vy >= f.y - radius &&
+          vy <= f.y + h + radius
+        );
+      });
+    };
+
+    let nativeDragHandedOff = false;
+
+    const cleanupRemovedPaths = async (removedList: string[]) => {
+      if (removedList.length === 0) return;
+      const removedLower = new Set(removedList.map((p) => p.toLowerCase()));
+      const latestCfg = configRef.current;
+      if (!latestCfg) return;
+      if (!fromFolder) {
+        let changed = false;
+        const nextFences = latestCfg.fences.map((f) => ({
+          ...f,
+          tabs: f.tabs.map((t) => {
+            if (t.mapped_path) return t;
+            const filtered = t.item_paths.filter(
+              (p) => !removedLower.has(p.toLowerCase())
+            );
+            if (filtered.length !== t.item_paths.length) {
+              changed = true;
+            }
+            return { ...t, item_paths: filtered };
+          }),
+        }));
+        if (changed) {
+          const updatedCfg = { ...latestCfg, fences: nextFences };
+          persistConfig(updatedCfg);
+          await refreshAllFiles(updatedCfg);
+          return;
+        }
+      }
+      await refreshAllFiles(latestCfg);
+    };
+
+    const handoffToNativeDrag = async () => {
+      nativeDragHandedOff = true;
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      setPointerDrag(null);
+      setSelection(null);
+      invoke("set_modal_open", { open: false }).catch(console.error);
+
+      isDroppingRef.current = true;
+      try {
+        const res = await invoke<{
+          outcome: string;
+          effect: string;
+          removed_paths: string[];
+          desktop_paths: string[];
+        }>("start_native_file_drag", { paths: dragPaths });
+
+        for (const dp of res.desktop_paths) {
+          restoredIgnoreSet.current.add(dp.toLowerCase());
+        }
+
+        if (res.removed_paths.length > 0) {
+          await cleanupRemovedPaths(res.removed_paths);
+          window.dispatchEvent(new Event("deskbox-refresh-browse"));
+        } else if (res.outcome === "dropped") {
+          if (configRef.current) {
+            await refreshAllFiles(configRef.current);
+          }
+          window.dispatchEvent(new Event("deskbox-refresh-browse"));
+
+          // For large cross-volume Shift+Move, Explorer finishes deleting the source asynchronously
+          if (res.effect === "move") {
+            window.setTimeout(async () => {
+              const gone: string[] = [];
+              for (const p of dragPaths) {
+                const exists = await invoke<boolean>("path_exists", {
+                  path: p,
+                }).catch(() => true);
+                if (!exists) gone.push(p);
+              }
+              if (gone.length > 0) {
+                await cleanupRemovedPaths(gone);
+                window.dispatchEvent(new Event("deskbox-refresh-browse"));
+              }
+            }, 1800);
+          }
+        }
+      } catch (err) {
+        console.error("Native OLE drag failed:", err);
+      } finally {
+        window.setTimeout(() => {
+          isDroppingRef.current = false;
+        }, 800);
+      }
+    };
+
     const onMouseMove = (ev: MouseEvent) => {
+      if (nativeDragHandedOff) return;
       if (!started) {
         const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
         if (dist < 6) return;
         started = true;
       }
+
+      // Once the cursor leaves all fences, hand off to Windows native OLE DoDragDrop:
+      // - Only 4px outside when heading into open space/other apps (instant, effortless trigger)
+      // - 24px buffer when heading toward an adjacent fence so cross-fence drag stays smooth
+      if (!isPointInsideAnyFence(ev.clientX, ev.clientY, 0)) {
+        const margin = isNearOtherFence(
+          ev.clientX,
+          ev.clientY,
+          sourceFenceId,
+          48
+        )
+          ? 24
+          : 4;
+        if (!isPointInsideAnyFence(ev.clientX, ev.clientY, margin)) {
+          handoffToNativeDrag();
+          return;
+        }
+      }
+
       const hit = inspectPoint(ev.clientX, ev.clientY);
       const outside = !isPointInsideAnyFence(ev.clientX, ev.clientY);
       setPointerDrag({
@@ -1395,7 +1559,10 @@ export const App: React.FC = () => {
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
 
-      if (!started) return;
+      if (!started) {
+        invoke("set_modal_open", { open: false }).catch(console.error);
+        return;
+      }
       const hit = inspectPoint(ev.clientX, ev.clientY);
       const outside = !isPointInsideAnyFence(ev.clientX, ev.clientY);
       setPointerDrag(null);
@@ -1553,11 +1720,27 @@ export const App: React.FC = () => {
         if (fromFolder) {
           isDroppingRef.current = true;
           try {
-            for (let i = 0; i < itemsToDrag.length; i++) {
-              await invoke<string>("move_item_to_desktop", {
-                path: itemsToDrag[i].path,
-                atCursor: i === 0,
-              });
+            const dropPos = await invoke<[number, number] | null>(
+              "get_cursor_screen_pos"
+            ).catch(() => null);
+            const movedPaths: string[] = [];
+            for (const dragIt of itemsToDrag) {
+              try {
+                const movedPath = await invoke<string>("move_item_to_desktop", {
+                  path: dragIt.path,
+                  atCursor: false,
+                });
+                movedPaths.push(movedPath);
+              } catch (err) {
+                console.error("Failed to move item to desktop:", dragIt.path, err);
+              }
+            }
+            if (dropPos && movedPaths.length > 0) {
+              invoke("position_desktop_icons", {
+                paths: movedPaths,
+                x: dropPos[0],
+                y: dropPos[1],
+              }).catch(console.error);
             }
             if (configRef.current) {
               await refreshAllFiles(configRef.current);
@@ -1573,22 +1756,33 @@ export const App: React.FC = () => {
         } else if (itemsToDrag.length === 1) {
           handleMoveOutToDesktop(item, sourceFenceId, sourceTabId, true);
         } else {
-          // Batch restore multiple normal-fence items out to Desktop
+          // Batch restore multiple normal-fence items out to Desktop at the drop position
           isDroppingRef.current = true;
           try {
+            const dropPos = await invoke<[number, number] | null>(
+              "get_cursor_screen_pos"
+            ).catch(() => null);
             const restoredSet = new Set<string>();
-            for (let i = 0; i < itemsToDrag.length; i++) {
-              const dragIt = itemsToDrag[i];
+            const restoredPaths: string[] = [];
+            for (const dragIt of itemsToDrag) {
               try {
                 const restoredPath = await invoke<string>("restore_to_desktop", {
                   path: dragIt.path,
-                  atCursor: i === 0,
+                  atCursor: false,
                 });
                 restoredIgnoreSet.current.add(restoredPath.toLowerCase());
                 restoredSet.add(dragIt.path);
+                restoredPaths.push(restoredPath);
               } catch (err) {
                 console.error("Failed to restore item:", dragIt.path, err);
               }
+            }
+            if (dropPos && restoredPaths.length > 0) {
+              invoke("position_desktop_icons", {
+                paths: restoredPaths,
+                x: dropPos[0],
+                y: dropPos[1],
+              }).catch(console.error);
             }
             const latestCfg = configRef.current;
             if (latestCfg && restoredSet.size > 0) {
@@ -1765,6 +1959,7 @@ export const App: React.FC = () => {
   ) => {
     setFenceMenu(null);
     setContextMenu(null);
+    isNativeMenuOpenRef.current = true;
     try {
       const action = await invoke<string>("show_native_context_menu", {
         path: item.path,
@@ -1812,6 +2007,10 @@ export const App: React.FC = () => {
       }
     } catch (err) {
       console.error("Native context menu failed:", err);
+    } finally {
+      window.setTimeout(() => {
+        isNativeMenuOpenRef.current = false;
+      }, 100);
     }
   };
 
@@ -1947,6 +2146,11 @@ export const App: React.FC = () => {
       className={`desktop-canvas ${
         resolvedTheme === "light" ? "app-theme-light" : "app-theme-dark"
       }`}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          setSelection(null);
+        }
+      }}
       onContextMenu={(e) => e.preventDefault()}
     >
       {!config.fences_hidden &&

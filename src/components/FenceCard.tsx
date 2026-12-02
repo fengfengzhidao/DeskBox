@@ -1063,7 +1063,20 @@ export const FenceCard: React.FC<FenceCardProps> = ({
           "--list-pad-y": `${listPadY}px`,
         } as React.CSSProperties
       }
-      onMouseDown={() => onActivateFence(fence.id)}
+      onMouseDown={(e) => {
+        onActivateFence(fence.id);
+        if (
+          e.button === 0 &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.shiftKey &&
+          !(e.target as HTMLElement | null)?.closest(
+            ".desktop-item, .desktop-list-item, .item-rename-input, .list-item-rename-input"
+          )
+        ) {
+          onSelectItems(fence.id, [], null);
+        }
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
