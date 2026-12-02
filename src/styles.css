@@ -354,7 +354,7 @@ body.settings-mode #root {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 5px 8px;
+  padding: var(--list-pad-y, 5px) 8px;
   border-radius: 6px;
   cursor: pointer;
   transition: background 0.12s;
@@ -370,8 +370,8 @@ body.settings-mode #root {
 }
 
 .list-item-icon {
-  width: 18px;
-  height: 18px;
+  width: var(--list-icon-size, 18px);
+  height: var(--list-icon-size, 18px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -379,13 +379,13 @@ body.settings-mode #root {
 }
 
 .list-item-icon img {
-  width: 18px;
-  height: 18px;
+  width: var(--list-icon-size, 18px);
+  height: var(--list-icon-size, 18px);
   object-fit: contain;
 }
 
 .list-item-name {
-  font-size: 13px;
+  font-size: var(--list-font-size, 13px);
   color: rgba(255, 255, 255, 0.92);
   white-space: nowrap;
   overflow: hidden;
@@ -2309,9 +2309,7 @@ body.settings-light .proxy-test-banner.err {
 }
 
 .sort-popover {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 6px);
+  position: fixed;
   min-width: 168px;
   padding: 6px;
   border-radius: 10px;
@@ -2319,7 +2317,7 @@ body.settings-light .proxy-test-banner.err {
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
   backdrop-filter: blur(14px);
-  z-index: 60;
+  z-index: 9999;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -2382,35 +2380,43 @@ body.settings-light .proxy-test-banner.err {
   margin: 4px 2px;
 }
 
-.fence-card.fence-theme-light .sort-popover {
+.fence-card.fence-theme-light .sort-popover,
+.sort-popover.sort-popover-light {
   background: rgba(255, 255, 255, 0.97);
   border-color: rgba(15, 23, 42, 0.12);
   box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16);
 }
 
-.fence-card.fence-theme-light .sort-popover-title {
+.fence-card.fence-theme-light .sort-popover-title,
+.sort-popover.sort-popover-light .sort-popover-title {
   color: #64748b;
 }
 
-.fence-card.fence-theme-light .sort-popover-item {
+.fence-card.fence-theme-light .sort-popover-item,
+.sort-popover.sort-popover-light .sort-popover-item {
   color: #1e293b;
 }
 
-.fence-card.fence-theme-light .sort-popover-item:hover {
+.fence-card.fence-theme-light .sort-popover-item:hover,
+.sort-popover.sort-popover-light .sort-popover-item:hover {
   background: rgba(15, 23, 42, 0.06);
 }
 
-.fence-card.fence-theme-light .sort-popover-item.active {
+.fence-card.fence-theme-light .sort-popover-item.active,
+.sort-popover.sort-popover-light .sort-popover-item.active {
   background: rgba(37, 99, 235, 0.12);
   color: #2563eb;
 }
 
 .fence-card.fence-theme-light .sort-popover-item.active .sort-popover-meta,
-.fence-card.fence-theme-light .sort-popover-check {
+.fence-card.fence-theme-light .sort-popover-check,
+.sort-popover.sort-popover-light .sort-popover-item.active .sort-popover-meta,
+.sort-popover.sort-popover-light .sort-popover-check {
   color: #2563eb;
 }
 
-.fence-card.fence-theme-light .sort-popover-sep {
+.fence-card.fence-theme-light .sort-popover-sep,
+.sort-popover.sort-popover-light .sort-popover-sep {
   background: rgba(15, 23, 42, 0.08);
 }
 

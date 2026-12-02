@@ -31,6 +31,7 @@ import {
   clampFenceToViewport,
   computeNewFencePosition,
   getFenceRenderScale,
+  getMonitorScaleAtPoint,
 } from "./utils/snap";
 import { useResolvedTheme } from "./utils/systemTheme";
 
@@ -100,6 +101,9 @@ export const App: React.FC = () => {
   } | null>(null);
   const [pendingRenamePath, setPendingRenamePath] = useState<string | null>(null);
   const [activeFenceId, setActiveFenceId] = useState<string | null>(null);
+  const [openPopoverFenceId, setOpenPopoverFenceId] = useState<string | null>(
+    null
+  );
   const [moveProgress, setMoveProgress] = useState<FileMoveProgress | null>(null);
   const moveProgressTimerRef = useRef<number | null>(null);
   const [overlayBounds, setOverlayBounds] = useState<OverlayBounds>(() => ({
@@ -557,10 +561,27 @@ export const App: React.FC = () => {
     });
   }, [refreshAllFiles]);
 
+  const handlePopoverOpenChange = useCallback(
+    (fenceId: string, open: boolean) => {
+      setOpenPopoverFenceId((prev) => {
+        if (open) return fenceId;
+        return prev === fenceId ? null : prev;
+      });
+    },
+    []
+  );
+
   // Close context menus on global click / escape & keep mouse events active while dragging or menu open
   useEffect(() => {
     invoke("set_modal_open", {
-      open: Boolean(contextMenu || fenceMenu || tabMenu || bodyMenu || pointerDrag),
+      open: Boolean(
+        contextMenu ||
+          fenceMenu ||
+          tabMenu ||
+          bodyMenu ||
+          pointerDrag ||
+          openPopoverFenceId
+      ),
     }).catch(console.error);
     if (!contextMenu && !fenceMenu && !tabMenu && !bodyMenu) return;
 
@@ -579,7 +600,7 @@ export const App: React.FC = () => {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKey);
     };
-  }, [contextMenu, fenceMenu, tabMenu, bodyMenu, pointerDrag]);
+  }, [contextMenu, fenceMenu, tabMenu, bodyMenu, pointerDrag, openPopoverFenceId]);
 
   // Listen to native OS file drag-and-drop onto desktop fences
   useEffect(() => {
@@ -1874,6 +1895,53 @@ export const App: React.FC = () => {
     }
   };
 
+  const getContextMenuStyle = (
+    x: number,
+    y: number,
+    menuW: number,
+    menuH: number
+  ): React.CSSProperties => {
+    const bounds = overlayBounds;
+    const vx = x + bounds.origin_x;
+    const vy = y + bounds.origin_y;
+    const scale = getMonitorScaleAtPoint(
+      vx,
+      vy,
+      bounds.monitors,
+      bounds.window_scale
+    );
+    const visualW = menuW * scale;
+    const visualH = menuH * scale;
+
+    let monLeft = 0;
+    let monTop = 0;
+    let monRight = window.innerWidth;
+    let monBottom = window.innerHeight;
+    if (bounds.monitors.length > 0) {
+      const activeMon =
+        bounds.monitors.find(
+          (m) =>
+            vx >= m.x &&
+            vx <= m.x + m.width &&
+            vy >= m.y &&
+            vy <= m.y + m.height
+        ) ?? bounds.monitors[0];
+      monLeft = activeMon.x - bounds.origin_x;
+      monTop = activeMon.y - bounds.origin_y;
+      monRight = activeMon.x + activeMon.width - bounds.origin_x;
+      monBottom = activeMon.y + activeMon.height - bounds.origin_y;
+    }
+
+    const left = Math.max(monLeft + 8, Math.min(x, monRight - visualW - 8));
+    const top = Math.max(monTop + 8, Math.min(y, monBottom - visualH - 8));
+    return {
+      left: Math.round(left),
+      top: Math.round(top),
+      transform: scale !== 1 ? `scale(${scale})` : undefined,
+      transformOrigin: scale !== 1 ? "top left" : undefined,
+    };
+  };
+
   return (
     <div
       className={`desktop-canvas ${
@@ -1959,6 +2027,7 @@ export const App: React.FC = () => {
                 setTabMenu(null);
                 setBodyMenu({ x, y, fenceId, tab, folderPath });
               }}
+              onPopoverOpenChange={handlePopoverOpenChange}
             />
           );
         })}
@@ -1966,10 +2035,7 @@ export const App: React.FC = () => {
       {bodyMenu && (
         <div
           className="item-context-menu"
-          style={{
-            left: Math.max(8, Math.min(bodyMenu.x, window.innerWidth - 196)),
-            top: Math.max(8, Math.min(bodyMenu.y, window.innerHeight - 170)),
-          }}
+          style={getContextMenuStyle(bodyMenu.x, bodyMenu.y, 210, 175)}
           onClick={(e) => e.stopPropagation()}
         >
           <button
@@ -1995,10 +2061,7 @@ export const App: React.FC = () => {
       {tabMenu && (
         <div
           className="item-context-menu"
-          style={{
-            left: Math.max(8, Math.min(tabMenu.x, window.innerWidth - 196)),
-            top: Math.max(8, Math.min(tabMenu.y, window.innerHeight - 120)),
-          }}
+          style={getContextMenuStyle(tabMenu.x, tabMenu.y, 176, 110)}
           onClick={(e) => e.stopPropagation()}
         >
           <button onClick={() => handleAddTabFromMenu(tabMenu.fenceId)}>
@@ -2017,10 +2080,7 @@ export const App: React.FC = () => {
       {fenceMenu && (
         <div
           className="item-context-menu"
-          style={{
-            left: Math.max(8, Math.min(fenceMenu.x, window.innerWidth - 196)),
-            top: Math.max(8, Math.min(fenceMenu.y, window.innerHeight - 170)),
-          }}
+          style={getContextMenuStyle(fenceMenu.x, fenceMenu.y, 196, 180)}
           onClick={(e) => e.stopPropagation()}
         >
           <button onClick={handleCreateFenceFromOverlay}>
@@ -2120,10 +2180,7 @@ export const App: React.FC = () => {
       {contextMenu && (
         <div
           className="item-context-menu"
-          style={{
-            left: Math.min(contextMenu.x, window.innerWidth - 200),
-            top: Math.min(contextMenu.y, window.innerHeight - 170),
-          }}
+          style={getContextMenuStyle(contextMenu.x, contextMenu.y, 210, 180)}
           onClick={(e) => e.stopPropagation()}
         >
           <button

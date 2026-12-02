@@ -59,9 +59,9 @@ mod win32_impl {
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-        GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE,
-        GW_HWNDNEXT, HWND_BOTTOM, HWND_TOP, MONITORINFOF_PRIMARY, SPI_GETWORKAREA, SWP_NOACTIVATE,
+        GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM,
+        HWND_TOP, MONITORINFOF_PRIMARY, SPI_GETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
     };
@@ -267,33 +267,10 @@ mod win32_impl {
         }
     }
 
-    pub fn sync_overlay_geometry_if_needed(
-        window: &WebviewWindow,
-        always_on_bottom: bool,
-        last_layout: &mut Option<VirtualDesktopLayout>,
-    ) -> bool {
-        let Ok(raw_hwnd) = window.hwnd() else {
-            return false;
-        };
-        let hwnd = HWND(raw_hwnd.0);
+    pub fn check_layout_changed(last_layout: &mut Option<VirtualDesktopLayout>) -> bool {
         let layout = get_virtual_desktop_layout();
-
-        let layout_changed = last_layout.as_ref() != Some(&layout);
-        let rect_drifted = unsafe {
-            let mut wr = RECT::default();
-            if GetWindowRect(hwnd, &mut wr).is_ok() {
-                wr.left != layout.left
-                    || wr.top != layout.top
-                    || (wr.right - wr.left) != layout.width
-                    || (wr.bottom - wr.top) != layout.height
-            } else {
-                false
-            }
-        };
-
-        if layout_changed || rect_drifted {
+        if last_layout.as_ref() != Some(&layout) {
             *last_layout = Some(layout);
-            setup_desktop_overlay(window, always_on_bottom);
             return true;
         }
         false
@@ -362,16 +339,29 @@ mod win32_impl {
         }
     }
 
-    fn is_desktop_shell_class(hwnd: HWND) -> bool {
+    fn get_window_class(hwnd: HWND) -> Option<String> {
         unsafe {
             let mut cls_buf = [0u16; 64];
             let len = GetClassNameW(hwnd, &mut cls_buf) as usize;
             if len == 0 {
-                return false;
+                return None;
             }
-            let cls = String::from_utf16_lossy(&cls_buf[..len]);
-            matches!(cls.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView")
+            Some(String::from_utf16_lossy(&cls_buf[..len]))
         }
+    }
+
+    fn is_desktop_shell_class(hwnd: HWND) -> bool {
+        matches!(
+            get_window_class(hwnd).as_deref(),
+            Some("Progman" | "WorkerW" | "SHELLDLL_DefView")
+        )
+    }
+
+    fn is_native_menu_host_class(hwnd: HWND) -> bool {
+        matches!(
+            get_window_class(hwnd).as_deref(),
+            Some("DesktopFencesNativeMenuHost" | "#32768")
+        )
     }
 
     /// Keep the desktop overlay pinned beneath normal application windows whenever
@@ -392,8 +382,8 @@ mod win32_impl {
             *last_fg = fg_raw;
 
             // Do not fight focus while the user is actively interacting inside a fence
-            // (e.g. inline rename, search box, or keyboard shortcuts)
-            if fg == hwnd {
+            // (e.g. inline rename, search box, keyboard shortcuts) or our native shell menu
+            if fg == hwnd || (!fg.0.is_null() && is_native_menu_host_class(fg)) {
                 return;
             }
 
@@ -409,7 +399,7 @@ mod win32_impl {
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                     );
                 }
                 return;
@@ -446,7 +436,7 @@ mod win32_impl {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                 );
             }
         }
@@ -667,15 +657,14 @@ pub fn init_desktop_layer(
             {
                 win32_impl::ensure_overlay_visible(&window, is_bottom);
                 z_tick = z_tick.wrapping_add(1);
-                if z_tick % 35 == 0
-                    && win32_impl::sync_overlay_geometry_if_needed(
-                        &window,
-                        is_bottom,
-                        &mut last_layout,
-                    )
-                {
-                    let bounds = get_overlay_bounds(&app_handle_for_loop);
-                    let _ = app_handle_for_loop.emit("overlay-bounds-changed", &bounds);
+                if z_tick % 35 == 0 && win32_impl::check_layout_changed(&mut last_layout) {
+                    let app_clone = app_handle_for_loop.clone();
+                    let win_clone = window.clone();
+                    let _ = app_handle_for_loop.run_on_main_thread(move || {
+                        win32_impl::setup_desktop_overlay(&win_clone, is_bottom);
+                        let bounds = get_overlay_bounds(&app_clone);
+                        let _ = app_clone.emit("overlay-bounds-changed", &bounds);
+                    });
                 }
                 if is_bottom {
                     win32_impl::enforce_bottom_z_order(&window, &mut last_fg, z_tick % 10 == 0);

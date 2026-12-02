@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -115,6 +123,7 @@ interface FenceCardProps {
     tab: FenceTab,
     folderPath: string | null
   ) => void;
+  onPopoverOpenChange?: (fenceId: string, open: boolean) => void;
 }
 
 export const FenceCard: React.FC<FenceCardProps> = ({
@@ -151,6 +160,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   onOpenFenceMenu,
   onOpenTabMenu,
   onOpenBodyMenu,
+  onPopoverOpenChange,
 }) => {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
@@ -159,6 +169,13 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const [statusToast, setStatusToast] = useState<string | null>(null);
   const [showThemePicker, setShowThemePicker] = useState(false);
   const [showSortMenu, setShowSortMenu] = useState(false);
+  const [sortPopoverPos, setSortPopoverPos] = useState<{
+    left: number;
+    top: number;
+  }>({ left: -9999, top: -9999 });
+  const sortBtnRef = useRef<HTMLButtonElement | null>(null);
+  const sortPopoverRef = useRef<HTMLDivElement | null>(null);
+  const renderScale = getFenceRenderScale(fence, monitors, windowScale);
 
   // Marquee drag-box selection state
   const [marqueeRect, setMarqueeRect] = useState<{
@@ -277,16 +294,90 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     };
   }, [onChangeIconSize, showToast]);
 
-  // Close theme picker & sort popover when clicking outside
+  // Close theme picker & sort popover when clicking outside or pressing Escape
   useEffect(() => {
     if (!showThemePicker && !showSortMenu) return;
     const close = () => {
       setShowThemePicker(false);
       setShowSortMenu(false);
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
     window.addEventListener("click", close);
-    return () => window.removeEventListener("click", close);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [showThemePicker, showSortMenu]);
+
+  // Keep overlay mouse capture active while portaled sort popover is open
+  useEffect(() => {
+    onPopoverOpenChange?.(fence.id, showSortMenu);
+    return () => {
+      if (showSortMenu) {
+        onPopoverOpenChange?.(fence.id, false);
+      }
+    };
+  }, [fence.id, showSortMenu, onPopoverOpenChange]);
+
+  // Smart-position the portaled sort popover within the active monitor work area
+  // (prefer above button; auto-flip below when near screen top; clamp inside monitor)
+  useLayoutEffect(() => {
+    if (!showSortMenu) return;
+    const btn = sortBtnRef.current;
+    const pop = sortPopoverRef.current;
+    if (!btn || !pop) return;
+
+    const btnRect = btn.getBoundingClientRect();
+    const popW = (pop.offsetWidth || 176) * renderScale;
+    const popH = (pop.offsetHeight || 260) * renderScale;
+    const gap = 6;
+    const pad = 8;
+
+    // Determine active monitor bounds in overlay-local CSS coordinates
+    let monLeft = 0;
+    let monTop = 0;
+    let monRight = window.innerWidth;
+    let monBottom = window.innerHeight;
+    if (monitors && monitors.length > 0) {
+      const btnVx = btnRect.left + btnRect.width / 2 + originX;
+      const btnVy = btnRect.top + btnRect.height / 2 + originY;
+      const activeMon =
+        monitors.find(
+          (m) =>
+            btnVx >= m.x &&
+            btnVx <= m.x + m.width &&
+            btnVy >= m.y &&
+            btnVy <= m.y + m.height
+        ) ?? monitors[0];
+      monLeft = activeMon.x - originX;
+      monTop = activeMon.y - originY;
+      monRight = activeMon.x + activeMon.width - originX;
+      monBottom = activeMon.y + activeMon.height - originY;
+    }
+
+    const spaceAbove = btnRect.top - monTop - pad;
+    const spaceBelow = monBottom - btnRect.bottom - pad;
+
+    let top: number;
+    if (spaceAbove >= popH + gap) {
+      top = btnRect.top - popH - gap;
+    } else if (spaceBelow >= popH + gap) {
+      top = btnRect.bottom + gap;
+    } else if (spaceBelow > spaceAbove) {
+      top = Math.min(monBottom - popH - pad, btnRect.bottom + gap);
+    } else {
+      top = Math.max(monTop + pad, btnRect.top - popH - gap);
+    }
+    top = Math.max(monTop + pad, Math.min(monBottom - popH - pad, top));
+
+    let left = btnRect.right - popW;
+    left = Math.max(monLeft + pad, Math.min(monRight - popW - pad, left));
+
+    setSortPopoverPos({ left: Math.round(left), top: Math.round(top) });
+  }, [showSortMenu, monitors, originX, originY, renderScale]);
 
   const sortBy: SortBy = (fence.sort_by as SortBy) || "manual";
   const sortOrder: SortOrder = (fence.sort_order as SortOrder) || "asc";
@@ -703,7 +794,6 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const locked = Boolean(fence.locked);
   const selectedThemeId = getSelectedThemeId(fence.theme);
   const theme = resolveFenceTheme(fence.theme, systemTheme);
-  const renderScale = getFenceRenderScale(fence, monitors, windowScale);
 
   const handleHeaderMouseDown = (e: React.MouseEvent) => {
     if (locked) return;
@@ -931,6 +1021,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const safeIconSize = Math.max(20, Math.min(64, Math.round(iconSize || 36)));
   const gridCellMin = Math.max(52, safeIconSize + 30);
   const itemFontSize = safeIconSize <= 26 ? 11 : safeIconSize >= 48 ? 13 : 12;
+  const listIconSize = Math.round(Math.max(14, Math.min(34, safeIconSize * 0.5)));
+  const listFontSize = Math.round(Math.max(11, Math.min(18, 9.5 + safeIconSize * 0.1)));
+  const listPadY = Math.round(Math.max(3, Math.min(9, safeIconSize * 0.14)));
   const [r, g, b] = theme.rgb;
   const activeDropFolderPath =
     currentBrowseFolder?.path ?? activeTab?.mapped_path ?? undefined;
@@ -965,6 +1058,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
           "--icon-size": `${safeIconSize}px`,
           "--grid-cell-min": `${gridCellMin}px`,
           "--item-font-size": `${itemFontSize}px`,
+          "--list-icon-size": `${listIconSize}px`,
+          "--list-font-size": `${listFontSize}px`,
+          "--list-pad-y": `${listPadY}px`,
         } as React.CSSProperties
       }
       onMouseDown={() => onActivateFence(fence.id)}
@@ -1148,7 +1244,21 @@ export const FenceCard: React.FC<FenceCardProps> = ({
 
       {/* Folder Drill-Down Breadcrumb Bar */}
       {!fence.collapsed && isBrowsingSubfolder && currentBrowseFolder && (
-        <div className="fence-breadcrumb">
+        <div
+          className="fence-breadcrumb"
+          onContextMenu={(e) => {
+            if (!activeTab) return;
+            e.preventDefault();
+            e.stopPropagation();
+            onOpenBodyMenu(
+              e.clientX,
+              e.clientY,
+              fence.id,
+              activeTab,
+              currentBrowseFolder.path
+            );
+          }}
+        >
           <button
             className="breadcrumb-back-btn"
             title="返回上一级"
@@ -1502,9 +1612,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                             draggable={false}
                           />
                         ) : item.is_dir ? (
-                          <FolderIcon size={16} color="#fbbf24" />
+                          <FolderIcon size={Math.max(14, listIconSize - 2)} color="#fbbf24" />
                         ) : (
-                          <FileIcon size={16} color="#94a3b8" />
+                          <FileIcon size={Math.max(14, listIconSize - 2)} color="#94a3b8" />
                         )}
                       </div>
                       {isRenaming ? (
@@ -1560,6 +1670,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                       onClick={(e) => e.stopPropagation()}
                     >
                       <button
+                        ref={sortBtnRef}
                         className={`footer-icon-btn ${
                           autoSort && sortBy !== "manual" ? "active" : ""
                         }`}
@@ -1578,95 +1689,113 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                         <ArrowUpDown size={13} />
                       </button>
 
-                      {showSortMenu && (
-                        <div className="sort-popover">
-                          <div className="sort-popover-title">排序方式</div>
-                          {SORT_OPTIONS.map((opt) => {
-                            const active = sortBy === opt.value;
-                            return (
-                              <button
-                                key={opt.value}
-                                className={`sort-popover-item ${
-                                  active ? "active" : ""
-                                }`}
-                                onClick={() => {
-                                  const nextOrder: SortOrder =
-                                    active && sortOrder === "asc"
-                                      ? "desc"
-                                      : "asc";
-                                  applySort(
-                                    opt.value,
-                                    nextOrder,
-                                    sortDirsFirst,
-                                    autoSort
-                                  );
-                                  setShowSortMenu(false);
-                                }}
-                              >
-                                <span>按{opt.label}</span>
-                                <span className="sort-popover-meta">
-                                  {active
-                                    ? sortOrder === "asc"
-                                      ? "↑ 升序"
-                                      : "↓ 降序"
-                                    : ""}
-                                </span>
-                              </button>
-                            );
-                          })}
-                          <div className="sort-popover-sep" />
-                          <button
-                            className="sort-popover-item"
-                            onClick={() =>
-                              applySort(
-                                sortBy === "manual" ? "name" : sortBy,
-                                sortOrder === "asc" ? "desc" : "asc",
-                                sortDirsFirst,
-                                autoSort
-                              )
-                            }
+                      {showSortMenu &&
+                        createPortal(
+                          <div
+                            ref={sortPopoverRef}
+                            className={`sort-popover ${
+                              theme.isLight ? "sort-popover-light" : ""
+                            }`}
+                            style={{
+                              left: sortPopoverPos.left,
+                              top: sortPopoverPos.top,
+                              transform:
+                                renderScale !== 1
+                                  ? `scale(${renderScale})`
+                                  : undefined,
+                              transformOrigin:
+                                renderScale !== 1 ? "top left" : undefined,
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            onMouseDown={(e) => e.stopPropagation()}
                           >
-                            <span>排序方向</span>
-                            <span className="sort-popover-meta">
-                              {sortOrder === "asc" ? "↑ 升序" : "↓ 降序"}
-                            </span>
-                          </button>
-                          <button
-                            className="sort-popover-item"
-                            onClick={() =>
-                              applySort(
-                                sortBy,
-                                sortOrder,
-                                !sortDirsFirst,
-                                autoSort
-                              )
-                            }
-                          >
-                            <span>文件夹置顶</span>
-                            <span className="sort-popover-check">
-                              {sortDirsFirst && <Check size={12} />}
-                            </span>
-                          </button>
-                          {!activeTab.mapped_path && !isBrowsingSubfolder && (
+                            <div className="sort-popover-title">排序方式</div>
+                            {SORT_OPTIONS.map((opt) => {
+                              const active = sortBy === opt.value;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  className={`sort-popover-item ${
+                                    active ? "active" : ""
+                                  }`}
+                                  onClick={() => {
+                                    const nextOrder: SortOrder =
+                                      active && sortOrder === "asc"
+                                        ? "desc"
+                                        : "asc";
+                                    applySort(
+                                      opt.value,
+                                      nextOrder,
+                                      sortDirsFirst,
+                                      autoSort
+                                    );
+                                  }}
+                                >
+                                  <span>按{opt.label}</span>
+                                  <span className="sort-popover-meta">
+                                    {active
+                                      ? sortOrder === "asc"
+                                        ? "↑ 升序"
+                                        : "↓ 降序"
+                                      : ""}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                            <div className="sort-popover-sep" />
+                            <button
+                              className="sort-popover-item"
+                              onClick={() =>
+                                applySort(
+                                  sortBy === "manual" ? "name" : sortBy,
+                                  sortOrder === "asc" ? "desc" : "asc",
+                                  sortDirsFirst,
+                                  autoSort
+                                )
+                              }
+                            >
+                              <span>排序方向</span>
+                              <span className="sort-popover-meta">
+                                {sortOrder === "asc" ? "↑ 升序" : "↓ 降序"}
+                              </span>
+                            </button>
                             <button
                               className="sort-popover-item"
                               onClick={() =>
                                 applySort(
                                   sortBy,
                                   sortOrder,
-                                  sortDirsFirst,
-                                  !autoSort
+                                  !sortDirsFirst,
+                                  autoSort
                                 )
                               }
                             >
-                              <span>持续自动排序</span>
+                              <span>文件夹置顶</span>
                               <span className="sort-popover-check">
-                                {autoSort && <Check size={12} />}
+                                {sortDirsFirst && <Check size={12} />}
                               </span>
                             </button>
-                          )}
-                        </div>
-                      )}
+                            {!activeTab.mapped_path && !isBrowsingSubfolder && (
+                              <button
+                                className="sort-popover-item"
+                                onClick={() =>
+                                  applySort(
+                                    sortBy,
+                                    sortOrder,
+                                    sortDirsFirst,
+                                    !autoSort
+                                  )
+                                }
+                              >
+                                <span>持续自动排序</span>
+                                <span className="sort-popover-check">
+                                  {autoSort && <Check size={12} />}
+                                </span>
+                              </button>
+                            )}
+                          </div>,
+                          document.body
+                        )}
                     </div>
                   )}
                   <button

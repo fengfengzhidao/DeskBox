@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "deskbox"
-version = "1.4.1"
+version = "1.4.2"
 dependencies = [
  "base64 0.22.1",
  "dirs 5.0.1",
