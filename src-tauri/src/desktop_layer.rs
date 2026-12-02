@@ -61,8 +61,8 @@ mod win32_impl {
         EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
         GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
         ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM,
-        HWND_TOP, MONITORINFOF_PRIMARY, SPI_GETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+        HWND_TOP, MONITORINFOF_PRIMARY, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
     };
 
@@ -364,15 +364,22 @@ mod win32_impl {
         )
     }
 
-    /// Keep the desktop overlay pinned beneath normal application windows whenever
-    /// focus is on another app, preventing the overlay from floating over active software.
-    pub fn enforce_bottom_z_order(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ZOrderAction {
+        None,
+        RaiseAboveDesktop,
+        SinkToBottom,
+    }
+
+    /// Inspect foreground window & Z-order from the background thread (read-only Win32 calls)
+    /// and return what Z-order adjustment should be executed on the main UI thread.
+    pub fn check_bottom_z_order(
         window: &WebviewWindow,
         last_fg: &mut isize,
         periodic_check: bool,
-    ) {
+    ) -> ZOrderAction {
         let Ok(raw_hwnd) = window.hwnd() else {
-            return;
+            return ZOrderAction::None;
         };
         let hwnd = HWND(raw_hwnd.0);
         unsafe {
@@ -384,33 +391,20 @@ mod win32_impl {
             // Do not fight focus while the user is actively interacting inside a fence
             // (e.g. inline rename, search box, keyboard shortcuts) or our native shell menu
             if fg == hwnd || (!fg.0.is_null() && is_native_menu_host_class(fg)) {
-                return;
+                return ZOrderAction::None;
             }
 
             // When user presses Win+D or focuses the Desktop (Progman / WorkerW / SHELLDLL_DefView),
             // keep the overlay owned by the desktop host and NEVER sink it behind the raised desktop!
             if !fg.0.is_null() && is_desktop_shell_class(fg) {
                 if fg_changed || periodic_check {
-                    bind_owner_to_desktop(hwnd);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOP,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                    );
+                    return ZOrderAction::RaiseAboveDesktop;
                 }
-                return;
+                return ZOrderAction::None;
             }
 
             if !fg_changed && !periodic_check {
-                return;
-            }
-
-            if periodic_check {
-                bind_owner_to_desktop(hwnd);
+                return ZOrderAction::None;
             }
 
             // Check if any visible non-desktop window currently sits behind our overlay
@@ -418,9 +412,12 @@ mod win32_impl {
             if !needs_sink {
                 let mut next = GetWindow(hwnd, GW_HWNDNEXT).unwrap_or_default();
                 let mut steps = 0;
-                while !next.0.is_null() && steps < 24 {
+                while !next.0.is_null() && steps < 512 {
                     steps += 1;
-                    if IsWindowVisible(next).as_bool() && !is_desktop_shell_class(next) {
+                    if IsWindowVisible(next).as_bool()
+                        && !is_desktop_shell_class(next)
+                        && !is_native_menu_host_class(next)
+                    {
                         needs_sink = true;
                         break;
                     }
@@ -429,15 +426,47 @@ mod win32_impl {
             }
 
             if needs_sink {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_BOTTOM,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                );
+                ZOrderAction::SinkToBottom
+            } else {
+                ZOrderAction::None
+            }
+        }
+    }
+
+    /// Apply Z-order adjustment on the main UI thread (the thread that owns `hwnd`),
+    /// avoiding cross-thread SetWindowPos deadlocks and ensuring HWND_BOTTOM takes effect reliably.
+    pub fn apply_z_order_action(window: &WebviewWindow, action: ZOrderAction) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            match action {
+                ZOrderAction::None => {}
+                ZOrderAction::RaiseAboveDesktop => {
+                    bind_owner_to_desktop(hwnd);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                ZOrderAction::SinkToBottom => {
+                    bind_owner_to_desktop(hwnd);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_BOTTOM,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             }
         }
     }
@@ -649,6 +678,8 @@ pub fn init_desktop_layer(
         #[cfg(windows)]
         let mut last_layout: Option<win32_impl::VirtualDesktopLayout> =
             Some(win32_impl::get_virtual_desktop_layout());
+        #[cfg(windows)]
+        let z_pending = Arc::new(AtomicBool::new(false));
         loop {
             std::thread::sleep(Duration::from_millis(35));
 
@@ -667,7 +698,21 @@ pub fn init_desktop_layer(
                     });
                 }
                 if is_bottom {
-                    win32_impl::enforce_bottom_z_order(&window, &mut last_fg, z_tick % 10 == 0);
+                    let action =
+                        win32_impl::check_bottom_z_order(&window, &mut last_fg, z_tick % 10 == 0);
+                    if action != win32_impl::ZOrderAction::None
+                        && !z_pending.swap(true, Ordering::AcqRel)
+                    {
+                        let win_clone = window.clone();
+                        let pending_clone = Arc::clone(&z_pending);
+                        let res = app_handle_for_loop.run_on_main_thread(move || {
+                            win32_impl::apply_z_order_action(&win_clone, action);
+                            pending_clone.store(false, Ordering::Release);
+                        });
+                        if res.is_err() {
+                            z_pending.store(false, Ordering::Release);
+                        }
+                    }
                 }
             }
 
