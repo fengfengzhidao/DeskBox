@@ -17,6 +17,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { FenceCard } from "./components/FenceCard";
+import { FenceModal } from "./components/FenceModal";
 import {
   AppConfig,
   DesktopItem,
@@ -86,9 +87,11 @@ export const App: React.FC = () => {
   const [mappedItems, setMappedItems] = useState<Record<string, DesktopItem[]>>(
     {}
   );
-  const [externalHoverFenceId, setExternalHoverFenceId] = useState<string | null>(
-    null
-  );
+  const [externalHover, setExternalHover] = useState<{
+    fenceId: string;
+    dirPath: string | null;
+    dirName: string | null;
+  } | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [fenceMenu, setFenceMenu] = useState<FenceMenuState | null>(null);
   const [tabMenu, setTabMenu] = useState<TabMenuState | null>(null);
@@ -104,6 +107,7 @@ export const App: React.FC = () => {
   const [openPopoverFenceId, setOpenPopoverFenceId] = useState<string | null>(
     null
   );
+  const [modalFenceId, setModalFenceId] = useState<string | null>(null);
   const [moveProgress, setMoveProgress] = useState<FileMoveProgress | null>(null);
   const moveProgressTimerRef = useRef<number | null>(null);
   const [overlayBounds, setOverlayBounds] = useState<OverlayBounds>(() => ({
@@ -581,7 +585,8 @@ export const App: React.FC = () => {
           tabMenu ||
           bodyMenu ||
           pointerDrag ||
-          openPopoverFenceId
+          openPopoverFenceId ||
+          modalFenceId
       ),
     }).catch(console.error);
     if (!contextMenu && !fenceMenu && !tabMenu && !bodyMenu) return;
@@ -601,7 +606,15 @@ export const App: React.FC = () => {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKey);
     };
-  }, [contextMenu, fenceMenu, tabMenu, bodyMenu, pointerDrag, openPopoverFenceId]);
+  }, [
+    contextMenu,
+    fenceMenu,
+    tabMenu,
+    bodyMenu,
+    pointerDrag,
+    openPopoverFenceId,
+    modalFenceId,
+  ]);
 
   // Listen to native OS file drag-and-drop onto desktop fences
   useEffect(() => {
@@ -637,11 +650,36 @@ export const App: React.FC = () => {
         const payload = event.payload;
         if (payload.type === "over" || payload.type === "enter") {
           const target = findFenceAtPoint(payload.position.x, payload.position.y);
-          setExternalHoverFenceId(target ? target.id : null);
+          if (!target) {
+            setExternalHover((prev) => (prev === null ? prev : null));
+          } else {
+            const dpr = window.devicePixelRatio || 1;
+            const hoverEls = document.elementsFromPoint(
+              payload.position.x / dpr,
+              payload.position.y / dpr
+            );
+            let dirPath: string | null = null;
+            let dirName: string | null = null;
+            for (const el of hoverEls) {
+              if (el instanceof HTMLElement && el.dataset.dropItemDirPath) {
+                dirPath = el.dataset.dropItemDirPath;
+                dirName = el.dataset.dropItemDirName ?? null;
+                break;
+              }
+            }
+            setExternalHover((prev) =>
+              prev &&
+              prev.fenceId === target.id &&
+              prev.dirPath === dirPath &&
+              prev.dirName === dirName
+                ? prev
+                : { fenceId: target.id, dirPath, dirName }
+            );
+          }
         } else if (payload.type === "leave") {
-          setExternalHoverFenceId(null);
+          setExternalHover(null);
         } else if (payload.type === "drop") {
-          setExternalHoverFenceId(null);
+          setExternalHover(null);
           if (isDroppingRef.current) return;
 
           const target = findFenceAtPoint(payload.position.x, payload.position.y);
@@ -2094,6 +2132,236 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleMoveItemsToTarget = async (
+    items: DesktopItem[],
+    _sourceFenceId: string,
+    sourceTab: FenceTab,
+    targetFenceId: string,
+    targetTabId: string,
+    fromSubfolder: boolean
+  ) => {
+    const latestCfg = configRef.current ?? config;
+    const targetFence = latestCfg.fences.find((f) => f.id === targetFenceId);
+    const targetTab = targetFence?.tabs.find((t) => t.id === targetTabId);
+    if (!targetFence || !targetTab || items.length === 0) return;
+
+    const fromFolder = Boolean(sourceTab.mapped_path) || fromSubfolder;
+    isDroppingRef.current = true;
+    try {
+      if (targetTab.mapped_path) {
+        // Move into a mapped folder on disk
+        const targetDirLower = targetTab.mapped_path.toLowerCase();
+        const movedSet = new Set<string>();
+        for (const it of items) {
+          if (it.path.toLowerCase() === targetDirLower) continue;
+          try {
+            await invoke<string>("move_item_to_folder", {
+              path: it.path,
+              targetDir: targetTab.mapped_path,
+            });
+            movedSet.add(it.path);
+          } catch (err) {
+            console.error("Failed to move item to mapped folder:", it.path, err);
+          }
+        }
+        const cfgNow = configRef.current ?? latestCfg;
+        if (!fromFolder && movedSet.size > 0) {
+          const nextFences = cfgNow.fences.map((f) => ({
+            ...f,
+            tabs: f.tabs.map((t) =>
+              t.mapped_path
+                ? t
+                : {
+                    ...t,
+                    item_paths: t.item_paths.filter((p) => !movedSet.has(p)),
+                  }
+            ),
+          }));
+          const updated = { ...cfgNow, fences: nextFences };
+          persistConfig(updated);
+          await refreshAllFiles(updated);
+        } else {
+          await refreshAllFiles(cfgNow);
+        }
+        window.dispatchEvent(new Event("deskbox-refresh-browse"));
+      } else if (fromFolder) {
+        // Move from mapped folder / subfolder into regular vault tab
+        const vaultedPaths: string[] = [];
+        for (const it of items) {
+          try {
+            const vp = await invoke<string>("move_item_to_vault", {
+              path: it.path,
+            });
+            vaultedPaths.push(vp);
+          } catch (err) {
+            console.error("Failed to move item to vault:", it.path, err);
+          }
+        }
+        if (vaultedPaths.length > 0) {
+          try {
+            const loaded = await invoke<DesktopItem[]>("get_items_by_paths", {
+              paths: vaultedPaths,
+            });
+            if (loaded.length > 0) {
+              setExtraItems((prev) => {
+                const next = { ...prev };
+                for (const it of loaded) next[it.path] = it;
+                return next;
+              });
+            }
+          } catch (err) {
+            console.error("Failed to hydrate vaulted items:", err);
+          }
+          const cfgNow = configRef.current ?? latestCfg;
+          const vaultedLower = new Set(vaultedPaths.map((p) => p.toLowerCase()));
+          const nextFences = cfgNow.fences.map((f) => ({
+            ...f,
+            tabs: f.tabs.map((t) => {
+              if (t.mapped_path) return t;
+              const cleaned = t.item_paths.filter(
+                (p) => !vaultedLower.has(p.toLowerCase())
+              );
+              if (f.id === targetFenceId && t.id === targetTabId) {
+                return { ...t, item_paths: [...cleaned, ...vaultedPaths] };
+              }
+              return { ...t, item_paths: cleaned };
+            }),
+          }));
+          const updated = { ...cfgNow, fences: nextFences };
+          persistConfig(updated);
+          await refreshAllFiles(updated);
+          window.dispatchEvent(new Event("deskbox-refresh-browse"));
+        }
+      } else {
+        // Move between two regular vault tabs (pure config update)
+        const movePaths = items.map((i) => i.path);
+        const moveSet = new Set(movePaths.map((p) => p.toLowerCase()));
+        const cfgNow = configRef.current ?? latestCfg;
+        const nextFences = cfgNow.fences.map((f) => ({
+          ...f,
+          tabs: f.tabs.map((t) => {
+            if (t.mapped_path) return t;
+            const cleaned = t.item_paths.filter(
+              (p) => !moveSet.has(p.toLowerCase())
+            );
+            if (f.id === targetFenceId && t.id === targetTabId) {
+              return { ...t, item_paths: [...cleaned, ...movePaths] };
+            }
+            return { ...t, item_paths: cleaned };
+          }),
+        }));
+        persistConfig({ ...cfgNow, fences: nextFences });
+      }
+    } finally {
+      setTimeout(() => {
+        isDroppingRef.current = false;
+      }, 600);
+    }
+  };
+
+  const handleBatchRestoreToDesktop = async (
+    items: DesktopItem[],
+    fenceId: string,
+    tabId: string
+  ) => {
+    if (items.length === 0) return;
+    isDroppingRef.current = true;
+    const restoredSet = new Set<string>();
+    try {
+      for (const it of items) {
+        try {
+          const restoredPath = await invoke<string>("restore_to_desktop", {
+            path: it.path,
+            atCursor: false,
+          });
+          restoredIgnoreSet.current.add(restoredPath.toLowerCase());
+          restoredIgnoreSet.current.add(it.path.toLowerCase());
+          restoredSet.add(it.path);
+        } catch (err) {
+          console.error("Failed to restore item to desktop:", it.path, err);
+        }
+      }
+      if (restoredSet.size > 0) {
+        const latestCfg = configRef.current ?? config;
+        const nextFences = latestCfg.fences.map((f) =>
+          f.id !== fenceId
+            ? f
+            : {
+                ...f,
+                tabs: f.tabs.map((t) =>
+                  t.id !== tabId
+                    ? t
+                    : {
+                        ...t,
+                        item_paths: t.item_paths.filter(
+                          (p) => !restoredSet.has(p)
+                        ),
+                      }
+                ),
+              }
+        );
+        const updated = { ...latestCfg, fences: nextFences };
+        persistConfig(updated);
+        await refreshAllFiles(updated);
+      }
+    } finally {
+      setTimeout(() => {
+        isDroppingRef.current = false;
+      }, 600);
+    }
+  };
+
+  const handleBatchDeleteItems = async (
+    items: DesktopItem[],
+    fenceId: string,
+    tab: FenceTab,
+    isSubfolder: boolean
+  ) => {
+    if (items.length === 0) return;
+    isDroppingRef.current = true;
+    const deletedSet = new Set<string>();
+    try {
+      for (const it of items) {
+        try {
+          await invoke("delete_file_to_recycle_bin", { path: it.path });
+          deletedSet.add(it.path);
+        } catch (err) {
+          console.error("Failed to delete item:", it.path, err);
+        }
+      }
+      if (deletedSet.size > 0) {
+        const latestCfg = configRef.current ?? config;
+        if (tab.mapped_path || isSubfolder) {
+          await refreshAllFiles(latestCfg);
+          window.dispatchEvent(new Event("deskbox-refresh-browse"));
+        } else {
+          const nextFences = latestCfg.fences.map((f) =>
+            f.id !== fenceId
+              ? f
+              : {
+                  ...f,
+                  tabs: f.tabs.map((t) =>
+                    t.id !== tab.id
+                      ? t
+                      : {
+                          ...t,
+                          item_paths: t.item_paths.filter(
+                            (p) => !deletedSet.has(p)
+                          ),
+                        }
+                  ),
+                }
+          );
+          persistConfig({ ...latestCfg, fences: nextFences });
+        }
+      }
+    } finally {
+      setTimeout(() => {
+        isDroppingRef.current = false;
+      }, 600);
+    }
+  };
+
   const getContextMenuStyle = (
     x: number,
     y: number,
@@ -2189,13 +2457,24 @@ export const App: React.FC = () => {
               pendingRenamePath={
                 selection?.fenceId === fence.id ? pendingRenamePath : null
               }
-              isExternalDragOver={externalHoverFenceId === fence.id}
+              isExternalDragOver={
+                externalHover?.fenceId === fence.id && !externalHover.dirPath
+              }
+              externalHoverDirName={
+                externalHover?.fenceId === fence.id
+                  ? externalHover.dirName
+                  : null
+              }
               draggingItemPaths={
                 pointerDrag ? pointerDrag.items.map((it) => it.path) : []
               }
               hoverTargetItemPath={pointerDrag?.hoverItemPath ?? null}
               hoverDropIntoDirPath={
-                pointerDrag?.hoverDirName ? pointerDrag.hoverFolderPath : null
+                pointerDrag?.hoverDirName
+                  ? pointerDrag.hoverFolderPath
+                  : externalHover?.fenceId === fence.id
+                  ? externalHover.dirPath
+                  : null
               }
               hoverTargetTabId={pointerDrag?.hoverTabId ?? null}
               hoverTargetFenceId={pointerDrag?.hoverFenceId ?? null}
@@ -2230,6 +2509,13 @@ export const App: React.FC = () => {
                 setFenceMenu(null);
                 setTabMenu(null);
                 setBodyMenu({ x, y, fenceId, tab, folderPath });
+              }}
+              onOpenFenceModal={(fenceId) => {
+                setContextMenu(null);
+                setFenceMenu(null);
+                setTabMenu(null);
+                setBodyMenu(null);
+                setModalFenceId(fenceId);
               }}
               onPopoverOpenChange={handlePopoverOpenChange}
             />
@@ -2380,6 +2666,42 @@ export const App: React.FC = () => {
           )}
         </div>
       )}
+
+      {modalFenceId &&
+        (() => {
+          const targetFence = config.fences.find((f) => f.id === modalFenceId);
+          if (!targetFence) return null;
+          const modalItemsByTab: Record<string, DesktopItem[]> = {};
+          for (const tab of targetFence.tabs) {
+            modalItemsByTab[tab.id] = tab.mapped_path
+              ? mappedItems[tab.id] ?? []
+              : tab.item_paths
+                  .map((p) => itemMap.get(p))
+                  .filter((x): x is DesktopItem => Boolean(x));
+          }
+          return (
+            <FenceModal
+              fence={targetFence}
+              allFences={config.fences}
+              overlayBounds={overlayBounds}
+              opacity={config.fence_opacity ?? 0.72}
+              iconSize={targetFence.icon_size ?? config.icon_size ?? 36}
+              systemTheme={resolvedTheme}
+              itemsByTab={modalItemsByTab}
+              onClose={() => setModalFenceId(null)}
+              onUpdateFence={handleUpdateFence}
+              onChangeIconSize={handleChangeFenceIconSize}
+              onOpenItem={handleOpenItem}
+              onRenameItem={handleRenameItem}
+              onMoveItemsToTarget={handleMoveItemsToTarget}
+              onRestoreItemsToDesktop={handleBatchRestoreToDesktop}
+              onDeleteItems={handleBatchDeleteItems}
+              onContextMenuItem={(item, fenceId, tab, isSubfolder) => {
+                handleNativeItemContextMenu(item, fenceId, tab, isSubfolder);
+              }}
+            />
+          );
+        })()}
 
       {contextMenu && (
         <div

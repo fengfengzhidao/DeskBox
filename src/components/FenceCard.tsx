@@ -75,6 +75,7 @@ interface FenceCardProps {
   selectionAnchorPath: string | null;
   pendingRenamePath?: string | null;
   isExternalDragOver: boolean;
+  externalHoverDirName?: string | null;
   draggingItemPaths: string[];
   hoverTargetItemPath: string | null;
   hoverDropIntoDirPath?: string | null;
@@ -123,6 +124,7 @@ interface FenceCardProps {
     tab: FenceTab,
     folderPath: string | null
   ) => void;
+  onOpenFenceModal?: (fenceId: string) => void;
   onPopoverOpenChange?: (fenceId: string, open: boolean) => void;
 }
 
@@ -142,6 +144,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   selectionAnchorPath,
   pendingRenamePath,
   isExternalDragOver,
+  externalHoverDirName,
   draggingItemPaths,
   hoverTargetItemPath,
   hoverDropIntoDirPath,
@@ -160,6 +163,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   onOpenFenceMenu,
   onOpenTabMenu,
   onOpenBodyMenu,
+  onOpenFenceModal,
   onPopoverOpenChange,
 }) => {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
@@ -852,7 +856,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
 
   const handleHeaderDoubleClick = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest("button, input, .fence-tab")) return;
-    onUpdate({ ...fence, collapsed: !fence.collapsed });
+    onOpenFenceModal?.(fence.id);
   };
 
   const handleResizeMouseDown =
@@ -1525,6 +1529,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                       ) : (
                         <div className="item-name">{item.name}</div>
                       )}
+                      {isDropIntoDir && (
+                        <span className="drop-into-folder-badge">移入</span>
+                      )}
                     </div>
                   );
                 })}
@@ -1657,12 +1664,43 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                       ) : (
                         <div className="list-item-name">{item.name}</div>
                       )}
+                      {isDropIntoDir && (
+                        <span className="drop-into-folder-pill">移入此文件夹</span>
+                      )}
                     </div>
                   );
                 })}
               </div>
             )}
           </div>
+
+          {/* External Drag-and-Drop Destination Banner */}
+          {(isExternalDragOver || externalHoverDirName) && (
+            <div
+              className={`fence-drop-banner ${
+                externalHoverDirName ? "is-folder" : "is-fence"
+              }`}
+            >
+              {externalHoverDirName ? (
+                <>
+                  <FolderOpen size={13} />
+                  <span>松手移入文件夹「{externalHoverDirName}」</span>
+                </>
+              ) : currentBrowseFolder ? (
+                <>
+                  <FolderOpen size={13} />
+                  <span>松手移入文件夹「{currentBrowseFolder.name}」</span>
+                </>
+              ) : activeTab?.mapped_path ? (
+                <>
+                  <FolderOpen size={13} />
+                  <span>松手移入目录「{activeTab.title}」</span>
+                </>
+              ) : (
+                <span>松手移入分区「{activeTab?.title ?? ""}」</span>
+              )}
+            </div>
+          )}
 
           {/* Subtle Bottom Footer Bar (keep fixed height in pure mode so body area stays identical) */}
           <div className="fence-footer">
