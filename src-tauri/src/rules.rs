@@ -55,6 +55,15 @@ pub struct OrganizeRule {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchIndexRoot {
+    pub id: String,
+    pub path: String,
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 fn default_opacity() -> f64 {
     0.72
 }
@@ -69,6 +78,39 @@ fn default_icon_size() -> u32 {
 
 fn default_theme_mode() -> String {
     "system".to_string()
+}
+
+fn default_search_hotkey() -> String {
+    "Alt+Space".to_string()
+}
+
+pub fn default_search_index_roots() -> Vec<SearchIndexRoot> {
+    let mut roots = Vec::new();
+    if let Some(desktop) = dirs::desktop_dir() {
+        roots.push(SearchIndexRoot {
+            id: "root-desktop".to_string(),
+            path: desktop.to_string_lossy().to_string(),
+            label: "桌面".to_string(),
+            enabled: true,
+        });
+    }
+    if let Some(docs) = dirs::document_dir() {
+        roots.push(SearchIndexRoot {
+            id: "root-documents".to_string(),
+            path: docs.to_string_lossy().to_string(),
+            label: "文档".to_string(),
+            enabled: true,
+        });
+    }
+    if let Some(downloads) = dirs::download_dir() {
+        roots.push(SearchIndexRoot {
+            id: "root-downloads".to_string(),
+            path: downloads.to_string_lossy().to_string(),
+            label: "下载".to_string(),
+            enabled: true,
+        });
+    }
+    roots
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +140,12 @@ pub struct AppConfig {
     pub proxy_enabled: bool,
     #[serde(default)]
     pub proxy_url: String,
+    #[serde(default = "default_true")]
+    pub search_enabled: bool,
+    #[serde(default = "default_search_hotkey")]
+    pub search_hotkey: String,
+    #[serde(default = "default_search_index_roots")]
+    pub search_index_roots: Vec<SearchIndexRoot>,
 }
 
 impl Default for AppConfig {
@@ -119,6 +167,9 @@ impl Default for AppConfig {
             theme_mode: default_theme_mode(),
             proxy_enabled: false,
             proxy_url: String::new(),
+            search_enabled: true,
+            search_hotkey: default_search_hotkey(),
+            search_index_roots: default_search_index_roots(),
         }
     }
 }

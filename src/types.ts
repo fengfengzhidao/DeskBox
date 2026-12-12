@@ -51,6 +51,45 @@ export interface OrganizeRule {
 
 export type ThemeMode = "system" | "light" | "dark";
 
+export interface SearchIndexRoot {
+  id: string;
+  path: string;
+  label: string;
+  enabled: boolean;
+}
+
+export interface RootIndexStats {
+  root_id: string;
+  path: string;
+  file_count: number;
+  indexing: boolean;
+  last_indexed_ms: number;
+  error: string | null;
+}
+
+export interface SearchIndexStatus {
+  total_files: number;
+  is_indexing: boolean;
+  roots: RootIndexStats[];
+}
+
+export interface SearchResultItem {
+  name: string;
+  path: string;
+  parent_dir: string;
+  ext: string;
+  is_dir: boolean;
+  size: number;
+  modified_ms: number;
+}
+
+export interface SearchResponse {
+  items: SearchResultItem[];
+  total_matches: number;
+  total_indexed: number;
+  elapsed_ms: number;
+}
+
 export interface AppConfig {
   schema_version: number;
   fences: Fence[];
@@ -68,6 +107,9 @@ export interface AppConfig {
   theme_mode?: ThemeMode;
   proxy_enabled?: boolean;
   proxy_url?: string;
+  search_enabled?: boolean;
+  search_hotkey?: string;
+  search_index_roots?: SearchIndexRoot[];
 }
 
 export interface HitRect {

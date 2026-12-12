@@ -1,6 +1,6 @@
 [package]
 name = "deskbox"
-version = "1.6.0"
+version = "1.7.0"
 description = "DeskBox - Lightweight Windows & macOS Desktop Fences & Organizer built with Rust + Tauri 2"
 authors = ["fengfengzhidao"]
 edition = "2021"
@@ -36,9 +36,11 @@ windows = { version = "0.58", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",

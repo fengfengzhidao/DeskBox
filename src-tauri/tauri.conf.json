@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DeskBox",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "identifier": "com.fengfengzhidao.deskbox",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -41,6 +41,23 @@
         "height": 640,
         "minWidth": 760,
         "minHeight": 520
+      },
+      {
+        "label": "search",
+        "title": "DeskBox 全局搜索",
+        "url": "index.html?mode=search",
+        "visible": false,
+        "transparent": false,
+        "decorations": false,
+        "alwaysOnTop": false,
+        "skipTaskbar": false,
+        "resizable": true,
+        "shadow": true,
+        "center": true,
+        "width": 680,
+        "height": 520,
+        "minWidth": 520,
+        "minHeight": 360
       }
     ],
     "security": {

@@ -1,14 +1,20 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { SearchApp } from "./SearchApp";
 import { SettingsApp } from "./SettingsApp";
 import "./styles.css";
 
-const isSettings =
-  new URLSearchParams(window.location.search).get("mode") === "settings";
+const mode = new URLSearchParams(window.location.search).get("mode");
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    {isSettings ? <SettingsApp /> : <App />}
+    {mode === "settings" ? (
+      <SettingsApp />
+    ) : mode === "search" ? (
+      <SearchApp />
+    ) : (
+      <App />
+    )}
   </React.StrictMode>
 );

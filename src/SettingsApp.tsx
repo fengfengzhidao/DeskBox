@@ -9,15 +9,26 @@ import {
   Check,
   Download,
   ExternalLink,
+  EyeOff,
   FolderOpen,
   FolderPlus,
   Globe,
+  Grid2x2,
+  HardDrive,
+  Keyboard,
+  Layers,
   LayoutGrid,
   Monitor,
   Moon,
+  MousePointerClick,
+  Palette,
   Plus,
+  Power,
   RefreshCw,
+  Search,
   Settings,
+  ShieldAlert,
+  Sliders,
   Sparkles,
   Sun,
   Trash2,
@@ -32,6 +43,8 @@ import {
   MonitorBounds,
   OrganizeRule,
   OverlayBounds,
+  SearchIndexRoot,
+  SearchIndexStatus,
   ThemeMode,
   UpdateInfo,
   UpdateProgress,
@@ -45,21 +58,81 @@ import { computeNewFencePosition } from "./utils/snap";
 import { useResolvedTheme } from "./utils/systemTheme";
 import { FENCE_THEMES, getSelectedThemeId } from "./utils/themes";
 
-type NavKey = "fences" | "rules" | "settings" | "proxy";
+type NavKey = "fences" | "rules" | "search" | "settings" | "proxy";
+
+function formatKeyFromEvent(e: KeyboardEvent): string | null {
+  const key = e.key;
+  if (["Control", "Alt", "Shift", "Meta"].includes(key)) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Win");
+
+  let mainKey = "";
+  if (e.code === "Space" || key === " ") {
+    mainKey = "Space";
+  } else if (/^Key[A-Z]$/.test(e.code)) {
+    mainKey = e.code.slice(3);
+  } else if (/^Digit[0-9]$/.test(e.code)) {
+    mainKey = e.code.slice(5);
+  } else if (/^F([1-9]|1[0-2])$/.test(e.code)) {
+    mainKey = e.code;
+  } else if (
+    ["Enter", "Tab", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown"].includes(
+      key
+    )
+  ) {
+    mainKey = key;
+  } else if (key.startsWith("Arrow")) {
+    mainKey = key.slice(5);
+  } else if (key.length === 1 && /^[a-zA-Z0-9`\-=[\]\\;',./]$/.test(key)) {
+    mainKey = key.toUpperCase();
+  }
+
+  if (!mainKey) return null;
+  const isFnKey = /^F([1-9]|1[0-2])$/.test(mainKey);
+  if (parts.length === 0 && !isFnKey) {
+    return null;
+  }
+  parts.push(mainKey);
+  return parts.join("+");
+}
+
+function formatIndexTime(ms: number): string {
+  if (!ms) return "尚未索引";
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}:${ss}`;
+}
 
 interface ToggleSwitchProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
+  showLabel?: boolean;
 }
 
-const ToggleSwitch: React.FC<ToggleSwitchProps> = ({ checked, onChange }) => (
-  <label className="toggle-switch">
-    <input
-      type="checkbox"
-      checked={checked}
-      onChange={(e) => onChange(e.target.checked)}
-    />
-    <span className="toggle-slider" />
+const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
+  checked,
+  onChange,
+  showLabel = true,
+}) => (
+  <label className="toggle-switch-wrap">
+    {showLabel && (
+      <span className="toggle-state-label">{checked ? "开" : "关"}</span>
+    )}
+    <span className="toggle-switch">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span className="toggle-slider" />
+    </span>
   </label>
 );
 
@@ -91,6 +164,13 @@ export const SettingsApp: React.FC = () => {
   } | null>(null);
   const [savingProxy, setSavingProxy] = useState(false);
   const [proxyJustSaved, setProxyJustSaved] = useState(false);
+  const [searchIndexStatus, setSearchIndexStatus] =
+    useState<SearchIndexStatus | null>(null);
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const [hotkeyError, setHotkeyError] = useState<string | null>(null);
+  const [quickIndexPresets, setQuickIndexPresets] = useState<
+    [string, string][]
+  >([]);
   const [settingsToast, setSettingsToast] = useState<{
     ok: boolean;
     message: string;
@@ -163,9 +243,29 @@ export const SettingsApp: React.FC = () => {
       setConfig(cfg);
       setProxyUrlDraft(cfg.proxy_url ?? "");
     });
+    invoke<SearchIndexStatus>("get_search_index_status")
+      .then((st) => setSearchIndexStatus(st))
+      .catch(console.error);
+    invoke<[string, string][]>("get_quick_index_presets")
+      .then((list) => setQuickIndexPresets(list))
+      .catch(console.error);
 
     const unlistenPromise = listen<AppConfig>("config-updated", (event) => {
       setConfig(event.payload);
+    });
+
+    const unlistenSearchIndex = listen<SearchIndexStatus>(
+      "search-index-updated",
+      (event) => {
+        setSearchIndexStatus(event.payload);
+      }
+    );
+
+    const unlistenNavigate = listen<string>("settings-navigate", (event) => {
+      const target = event.payload as NavKey;
+      if (["fences", "rules", "search", "settings", "proxy"].includes(target)) {
+        setActiveNav(target);
+      }
     });
 
     const unlistenProgress = listen<UpdateProgress>(
@@ -191,10 +291,55 @@ export const SettingsApp: React.FC = () => {
     return () => {
       document.body.classList.remove("settings-mode");
       unlistenPromise.then((u) => u());
+      unlistenSearchIndex.then((u) => u());
+      unlistenNavigate.then((u) => u());
       unlistenProgress.then((u) => u());
       unlistenOrganize.then((u) => u());
     };
   }, [handleCheckUpdate, showSettingsToast]);
+
+  const applyHotkeyChange = useCallback(
+    async (enabled: boolean, shortcut: string) => {
+      if (!config) return;
+      setHotkeyError(null);
+      try {
+        await invoke("update_search_hotkey", { enabled, shortcut });
+        persistConfig({
+          ...config,
+          search_enabled: enabled,
+          search_hotkey: shortcut,
+        });
+        showSettingsToast(
+          enabled
+            ? `全局搜索快捷键已更新为 ${shortcut}`
+            : "已关闭全局搜索快捷键"
+        );
+      } catch (err) {
+        const msg = String(err);
+        setHotkeyError(msg);
+        showSettingsToast(msg, false);
+      }
+    },
+    [config, persistConfig, showSettingsToast]
+  );
+
+  useEffect(() => {
+    if (!recordingHotkey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingHotkey(false);
+        return;
+      }
+      const combo = formatKeyFromEvent(e);
+      if (!combo) return;
+      setRecordingHotkey(false);
+      applyHotkeyChange(config?.search_enabled ?? true, combo);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recordingHotkey, applyHotkeyChange, config?.search_enabled]);
 
   if (!config) {
     return <div className="settings-loading">正在加载配置...</div>;
@@ -566,6 +711,67 @@ export const SettingsApp: React.FC = () => {
     }
   };
 
+  const indexRoots: SearchIndexRoot[] = config.search_index_roots ?? [];
+
+  const handleAddIndexRootPath = (folderPath: string, customLabel?: string) => {
+    const normalized = folderPath.trim();
+    if (!normalized) return;
+    if (
+      indexRoots.some(
+        (r) => r.path.toLowerCase() === normalized.toLowerCase()
+      )
+    ) {
+      showSettingsToast("该目录已在索引列表中", false);
+      return;
+    }
+    const label =
+      customLabel ||
+      normalized.split(/[\\/]/).filter(Boolean).pop() ||
+      normalized;
+    const newRoot: SearchIndexRoot = {
+      id: `root-${Date.now()}`,
+      path: normalized,
+      label,
+      enabled: true,
+    };
+    persistConfig({
+      ...config,
+      search_index_roots: [...indexRoots, newRoot],
+    });
+    showSettingsToast(`已新建索引「${label}」，正在后台建立索引...`);
+  };
+
+  const handlePickNewIndexRoot = async () => {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: "选择要新建全局搜索索引的目录或磁盘",
+    });
+    if (typeof selected === "string" && selected.length > 0) {
+      handleAddIndexRootPath(selected);
+    }
+  };
+
+  const handleToggleIndexRoot = (rootId: string, enabled: boolean) => {
+    const nextRoots = indexRoots.map((r) =>
+      r.id === rootId ? { ...r, enabled } : r
+    );
+    persistConfig({ ...config, search_index_roots: nextRoots });
+  };
+
+  const handleDeleteIndexRoot = (rootId: string) => {
+    const nextRoots = indexRoots.filter((r) => r.id !== rootId);
+    persistConfig({ ...config, search_index_roots: nextRoots });
+    showSettingsToast("已移除该索引目录");
+  };
+
+  const handleRebuildIndex = (rootId?: string) => {
+    invoke("rebuild_search_index", { rootId: rootId ?? null }).catch(
+      console.error
+    );
+    showSettingsToast(rootId ? "正在重建该目录索引..." : "正在重建全部索引...");
+  };
+
   return (
     <div className="settings-shell">
       <aside className="settings-sidebar">
@@ -573,7 +779,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.6.0</div>
+            <div className="brand-sub">控制中心 v1.7.0</div>
           </div>
         </div>
 
@@ -582,14 +788,19 @@ export const SettingsApp: React.FC = () => {
             className={`nav-item ${activeNav === "fences" ? "active" : ""}`}
             onClick={() => setActiveNav("fences")}
           >
-            <LayoutGrid size={16} /> 分区与标签管理
+            <span className="nav-icon nav-icon-blue">
+              <LayoutGrid size={16} />
+            </span>
+            <span className="nav-label">分区与标签管理</span>
           </button>
           <button
             className={`nav-item ${activeNav === "rules" ? "active" : ""}`}
             onClick={() => setActiveNav("rules")}
           >
-            <Sparkles size={16} />
-            <span>自动整理规则</span>
+            <span className="nav-icon nav-icon-purple">
+              <Sparkles size={16} />
+            </span>
+            <span className="nav-label">自动整理规则</span>
             {config.rules.some((r) => r.enabled) && (
               <span
                 className="nav-proxy-dot"
@@ -598,11 +809,25 @@ export const SettingsApp: React.FC = () => {
             )}
           </button>
           <button
+            className={`nav-item ${activeNav === "search" ? "active" : ""}`}
+            onClick={() => setActiveNav("search")}
+          >
+            <span className="nav-icon nav-icon-amber">
+              <Search size={16} />
+            </span>
+            <span className="nav-label">全局文件搜索</span>
+            {searchIndexStatus?.is_indexing && (
+              <RefreshCw size={12} className="spin" />
+            )}
+          </button>
+          <button
             className={`nav-item ${activeNav === "settings" ? "active" : ""}`}
             onClick={() => setActiveNav("settings")}
           >
-            <Settings size={16} />
-            <span>桌面与隐私设置</span>
+            <span className="nav-icon nav-icon-teal">
+              <Settings size={16} />
+            </span>
+            <span className="nav-label">桌面与隐私设置</span>
             {updateInfo?.has_update && (
               <span className="nav-update-dot" title="发现新版本" />
             )}
@@ -611,8 +836,10 @@ export const SettingsApp: React.FC = () => {
             className={`nav-item ${activeNav === "proxy" ? "active" : ""}`}
             onClick={() => setActiveNav("proxy")}
           >
-            <Globe size={16} />
-            <span>网络代理</span>
+            <span className="nav-icon nav-icon-sky">
+              <Globe size={16} />
+            </span>
+            <span className="nav-label">网络代理</span>
             {config.proxy_enabled && (
               <span className="nav-proxy-dot" title="已启用代理" />
             )}
@@ -759,13 +986,18 @@ export const SettingsApp: React.FC = () => {
               </p>
             </div>
 
-            <div className="setting-group-card">
-              <div className="setting-row">
-                <div className="setting-info">
-                  <strong>桌面新增文件自动归类</strong>
-                  <p>
-                    开启后，新保存到桌面的文件会按下方规则顺序自动收纳至对应分区（主动拖回桌面的文件不会被拉回）。
-                  </p>
+            <div className="setting-card-list">
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Sparkles size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">桌面新增文件自动归类</div>
+                    <div className="setting-desc">
+                      开启后，新保存到桌面的文件会按下方规则顺序自动收纳至对应分区（主动拖回桌面的文件不会被拉回）
+                    </div>
+                  </div>
                 </div>
                 <ToggleSwitch
                   checked={config.auto_organize}
@@ -775,19 +1007,24 @@ export const SettingsApp: React.FC = () => {
                 />
               </div>
 
-              <div className="setting-row">
-                <div className="setting-info">
-                  <strong>一键整理当前桌面</strong>
-                  <p>
-                    立即扫描当前桌面上的所有文件与快捷方式，按已启用的规则归入对应分区或映射文件夹。
-                  </p>
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Wand2 size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">一键整理当前桌面</div>
+                    <div className="setting-desc">
+                      立即扫描当前桌面上的所有文件与快捷方式，按已启用的规则归入对应分区或映射文件夹
+                    </div>
+                  </div>
                 </div>
                 <button
                   className="primary-btn"
                   disabled={organizing}
                   onClick={handleTriggerOrganize}
                 >
-                  <Wand2 size={15} />
+                  <Wand2 size={14} />
                   {organizing ? "正在整理..." : "一键整理桌面"}
                 </button>
               </div>
@@ -968,6 +1205,7 @@ export const SettingsApp: React.FC = () => {
                         </button>
                         <ToggleSwitch
                           checked={rule.enabled}
+                          showLabel={false}
                           onChange={(checked) =>
                             handleToggleRule(rule.id, checked)
                           }
@@ -988,6 +1226,244 @@ export const SettingsApp: React.FC = () => {
           </section>
         )}
 
+        {activeNav === "search" && (
+          <section className="settings-section">
+            <div className="section-header">
+              <h2>全局文件搜索</h2>
+              <p>
+                内置 Everything 风格极速文件搜索引擎，支持全局快捷键随时唤起，毫秒级检索已建立索引的文件与文件夹。
+              </p>
+            </div>
+
+            <div className="setting-group-label">快捷启动与快捷键</div>
+            <div className="setting-card-list">
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Search size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">启用全局快捷键唤起搜索</div>
+                    <div className="setting-desc">
+                      开启后，在任意界面按下快捷键即可瞬间弹出或收起全局文件搜索框
+                    </div>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.search_enabled ?? true}
+                  onChange={(checked) =>
+                    applyHotkeyChange(
+                      checked,
+                      config.search_hotkey || "Alt+Space"
+                    )
+                  }
+                />
+              </div>
+
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Keyboard size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">全局启动快捷键</div>
+                    <div className="setting-desc">
+                      {recordingHotkey
+                        ? "请直接按下新的组合键（如 Alt+Space、Ctrl+Shift+F），按 Esc 取消"
+                        : hotkeyError
+                        ? hotkeyError
+                        : "支持 Ctrl / Alt / Shift + 字母/数字/Space，或直接使用 F1-F12"}
+                    </div>
+                  </div>
+                </div>
+                <div className="hotkey-control-group">
+                  <span
+                    className={`hotkey-pill ${
+                      recordingHotkey ? "recording" : ""
+                    }`}
+                  >
+                    {recordingHotkey
+                      ? "请按下快捷键..."
+                      : config.search_hotkey || "Alt+Space"}
+                  </span>
+                  <button
+                    className="secondary-btn"
+                    onClick={() => {
+                      setHotkeyError(null);
+                      setRecordingHotkey((prev) => !prev);
+                    }}
+                  >
+                    {recordingHotkey ? "取消" : "修改快捷键"}
+                  </button>
+                  {(config.search_hotkey || "Alt+Space") !== "Alt+Space" && (
+                    <button
+                      className="small-btn"
+                      title="恢复默认快捷键 Alt+Space"
+                      onClick={() =>
+                        applyHotkeyChange(
+                          config.search_enabled ?? true,
+                          "Alt+Space"
+                        )
+                      }
+                    >
+                      重置
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <HardDrive size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">
+                      当前已索引{" "}
+                      {(searchIndexStatus?.total_files ?? 0).toLocaleString()}{" "}
+                      个文件与文件夹
+                    </div>
+                    <div className="setting-desc">
+                      {searchIndexStatus?.is_indexing
+                        ? "正在后台扫描目录并更新索引..."
+                        : "索引结果会自动缓存至本地，下次启动瞬间可用"}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  className="primary-btn"
+                  onClick={() => invoke("open_search_window").catch(console.error)}
+                >
+                  <Search size={14} /> 立即打开搜索框
+                </button>
+              </div>
+            </div>
+
+            <div className="setting-group-label">索引目录管理</div>
+            <div className="index-toolbar">
+              <div className="index-toolbar-actions">
+                <button
+                  className="primary-btn"
+                  onClick={handlePickNewIndexRoot}
+                >
+                  <FolderPlus size={14} /> 新建索引
+                </button>
+                <button
+                  className="secondary-btn"
+                  disabled={
+                    indexRoots.length === 0 || searchIndexStatus?.is_indexing
+                  }
+                  onClick={() => handleRebuildIndex()}
+                >
+                  <RefreshCw
+                    size={14}
+                    className={searchIndexStatus?.is_indexing ? "spin" : ""}
+                  />
+                  全部重建索引
+                </button>
+              </div>
+            </div>
+
+            {quickIndexPresets.length > 0 && (
+              <div className="index-presets-row">
+                <span className="rule-presets-label">快捷新建索引：</span>
+                {quickIndexPresets.map(([label, path]) => {
+                  const exists = indexRoots.some(
+                    (r) => r.path.toLowerCase() === path.toLowerCase()
+                  );
+                  return (
+                    <button
+                      key={path}
+                      className="small-btn"
+                      disabled={exists}
+                      title={exists ? "已添加" : `添加 ${path}`}
+                      onClick={() => handleAddIndexRootPath(path, label)}
+                    >
+                      {exists ? `✓ ${label}` : `+ ${label}`}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {indexRoots.length === 0 ? (
+              <div className="empty-state">
+                <HardDrive size={34} opacity={0.45} />
+                <h3>还没有配置索引目录</h3>
+                <p>
+                  点击上方“新建索引”选择任意文件夹或磁盘（如 D:\），即可实现毫秒级全局文件检索。
+                </p>
+              </div>
+            ) : (
+              <div className="setting-card-list">
+                {indexRoots.map((root) => {
+                  const stat = searchIndexStatus?.roots.find(
+                    (s) => s.root_id === root.id
+                  );
+                  return (
+                    <div key={root.id} className="index-root-card">
+                      <div className="setting-card-left">
+                        <span className="setting-card-icon">
+                          <FolderOpen size={18} />
+                        </span>
+                        <div className="setting-info">
+                          <div className="setting-title">{root.label}</div>
+                          <div className="index-root-path">{root.path}</div>
+                          <div className="index-root-meta">
+                            {stat?.indexing ? (
+                              <span className="badge">正在扫描索引中...</span>
+                            ) : stat?.error ? (
+                              <span className="badge badge-warn">
+                                {stat.error}
+                              </span>
+                            ) : (
+                              <>
+                                <span className="badge">
+                                  {(stat?.file_count ?? 0).toLocaleString()} 项
+                                </span>
+                                <span className="setting-desc">
+                                  更新于 {formatIndexTime(stat?.last_indexed_ms ?? 0)}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="index-root-actions">
+                        <button
+                          className="icon-btn"
+                          title="刷新重建此目录索引"
+                          disabled={stat?.indexing}
+                          onClick={() => handleRebuildIndex(root.id)}
+                        >
+                          <RefreshCw
+                            size={14}
+                            className={stat?.indexing ? "spin" : ""}
+                          />
+                        </button>
+                        <ToggleSwitch
+                          checked={root.enabled}
+                          showLabel={false}
+                          onChange={(checked) =>
+                            handleToggleIndexRoot(root.id, checked)
+                          }
+                        />
+                        <button
+                          className="icon-btn danger"
+                          title="移除此索引"
+                          onClick={() => handleDeleteIndexRoot(root.id)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
         {activeNav === "settings" && (
           <section className="settings-section">
             <div className="section-header">
@@ -996,12 +1472,17 @@ export const SettingsApp: React.FC = () => {
             </div>
 
             <div className="setting-group-label">通用设置</div>
-            <div className="setting-group-card">
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">开机自动启动</div>
-                  <div className="setting-desc">
-                    登录 Windows 时自动在后台启动桌面分区整理（当前用户启动项）
+            <div className="setting-card-list">
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Power size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">开机自动启动</div>
+                    <div className="setting-desc">
+                      登录 Windows 时自动在后台启动桌面分区整理（当前用户启动项）
+                    </div>
                   </div>
                 </div>
                 <ToggleSwitch
@@ -1010,11 +1491,16 @@ export const SettingsApp: React.FC = () => {
                 />
               </div>
 
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">显示快捷方式小箭头</div>
-                  <div className="setting-desc">
-                    关闭后，分区内的软件快捷方式图标将去除左下角小箭头
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <ExternalLink size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">显示快捷方式小箭头</div>
+                    <div className="setting-desc">
+                      关闭后，分区内的软件快捷方式图标将去除左下角小箭头
+                    </div>
                   </div>
                 </div>
                 <ToggleSwitch
@@ -1025,11 +1511,16 @@ export const SettingsApp: React.FC = () => {
                 />
               </div>
 
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">双击隐藏桌面图标及桌面分区</div>
-                  <div className="setting-desc">
-                    双击桌面空白处一键隐藏或恢复所有桌面图标与分区卡片
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <MousePointerClick size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">双击隐藏桌面图标及桌面分区</div>
+                    <div className="setting-desc">
+                      双击桌面空白处一键隐藏或恢复所有桌面图标与分区卡片
+                    </div>
                   </div>
                 </div>
                 <ToggleSwitch
@@ -1042,12 +1533,17 @@ export const SettingsApp: React.FC = () => {
             </div>
 
             <div className="setting-group-label">外观与显示</div>
-            <div className="setting-group-card">
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">外观主题</div>
-                  <div className="setting-desc">
-                    控制设置中心及未单独配色的桌面分区，默认跟随系统浅色 / 深色模式自动切换
+            <div className="setting-card-list">
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Palette size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">外观主题</div>
+                    <div className="setting-desc">
+                      控制设置中心及未单独配色的桌面分区，默认跟随系统浅色 / 深色模式自动切换
+                    </div>
                   </div>
                 </div>
                 <div className="theme-mode-segmented">
@@ -1074,11 +1570,16 @@ export const SettingsApp: React.FC = () => {
                 </div>
               </div>
 
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">默认分区图标大小</div>
-                  <div className="setting-desc">
-                    调节未单独设置分区的默认图标尺寸（在任意分区内按住 Ctrl + 鼠标滚轮可单独缩放该分区图标）
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Grid2x2 size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">默认分区图标大小</div>
+                    <div className="setting-desc">
+                      调节未单独设置分区的默认图标尺寸（在任意分区内按住 Ctrl + 鼠标滚轮可单独缩放该分区图标）
+                    </div>
                   </div>
                 </div>
                 <div className="opacity-control">
@@ -1101,11 +1602,16 @@ export const SettingsApp: React.FC = () => {
                 </div>
               </div>
 
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">分区背景透明度</div>
-                  <div className="setting-desc">
-                    实时调节所有桌面分区的磨砂背景不透明度
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Sliders size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">分区背景透明度</div>
+                    <div className="setting-desc">
+                      实时调节所有桌面分区的磨砂背景不透明度
+                    </div>
                   </div>
                 </div>
                 <div className="opacity-control">
@@ -1128,11 +1634,16 @@ export const SettingsApp: React.FC = () => {
                 </div>
               </div>
 
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">隐藏分区控制按钮（纯净模式）</div>
-                  <div className="setting-desc">
-                    隐藏分区左上角折叠/锁定按钮、右上角工具栏及右下角排序与视图切换按钮，让桌面更简洁
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <LayoutGrid size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">隐藏分区控制按钮（纯净模式）</div>
+                    <div className="setting-desc">
+                      隐藏分区左上角折叠/锁定按钮、右上角工具栏及右下角排序与视图切换按钮，让桌面更简洁
+                    </div>
                   </div>
                 </div>
                 <ToggleSwitch
@@ -1143,11 +1654,16 @@ export const SettingsApp: React.FC = () => {
                 />
               </div>
 
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">隐藏所有桌面分区（隐私模式）</div>
-                  <div className="setting-desc">
-                    临时隐藏桌面上的所有分区卡片，随时可在此恢复
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <EyeOff size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">隐藏所有桌面分区（隐私模式）</div>
+                    <div className="setting-desc">
+                      临时隐藏桌面上的所有分区卡片，随时可在此恢复
+                    </div>
                   </div>
                 </div>
                 <ToggleSwitch
@@ -1158,11 +1674,16 @@ export const SettingsApp: React.FC = () => {
                 />
               </div>
 
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">隐藏 Windows 原生桌面图标</div>
-                  <div className="setting-desc">
-                    隐藏系统默认桌面图标，由分区卡片接管展示（退出时自动恢复）
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Monitor size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">隐藏 Windows 原生桌面图标</div>
+                    <div className="setting-desc">
+                      隐藏系统默认桌面图标，由分区卡片接管展示（退出时自动恢复）
+                    </div>
                   </div>
                 </div>
                 <ToggleSwitch
@@ -1171,11 +1692,16 @@ export const SettingsApp: React.FC = () => {
                 />
               </div>
 
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">分区窗口始终贴合桌面底层</div>
-                  <div className="setting-desc">
-                    分区仅显示在桌面壁纸层，不会遮挡其他正在使用的软件窗口
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Layers size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">分区窗口始终贴合桌面底层</div>
+                    <div className="setting-desc">
+                      分区仅显示在桌面壁纸层，不会遮挡其他正在使用的软件窗口
+                    </div>
                   </div>
                 </div>
                 <ToggleSwitch
@@ -1190,25 +1716,30 @@ export const SettingsApp: React.FC = () => {
             <div className="setting-group-label">软件更新</div>
             <div className="setting-group-card">
               <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">
-                    当前版本 v{updateInfo?.current_version ?? "1.3.8"}
-                    {updateInfo?.has_update && (
-                      <span className="update-new-badge">
-                        新版本 v{updateInfo.latest_version}
-                      </span>
-                    )}
-                  </div>
-                  <div className="setting-desc">
-                    {checkingUpdate
-                      ? "正在从 GitHub Releases 检查最新版本..."
-                      : updateError
-                      ? updateError
-                      : updateInfo?.has_update
-                      ? `发现新版本 ${updateInfo.release_name}，点击立即更新将下载并静默覆盖升级后自动重启`
-                      : updateInfo
-                      ? `已是最新版本（v${updateInfo.latest_version}）`
-                      : "点击右侧按钮检查 GitHub Releases 最新版本"}
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <RefreshCw size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">
+                      当前版本 v{updateInfo?.current_version ?? "1.7.0"}
+                      {updateInfo?.has_update && (
+                        <span className="update-new-badge">
+                          新版本 v{updateInfo.latest_version}
+                        </span>
+                      )}
+                    </div>
+                    <div className="setting-desc">
+                      {checkingUpdate
+                        ? "正在从 GitHub Releases 检查最新版本..."
+                        : updateError
+                        ? updateError
+                        : updateInfo?.has_update
+                        ? `发现新版本 ${updateInfo.release_name}，点击立即更新将下载并静默覆盖升级后自动重启`
+                        : updateInfo
+                        ? `已是最新版本（v${updateInfo.latest_version}）`
+                        : "点击右侧按钮检查 GitHub Releases 最新版本"}
+                    </div>
                   </div>
                 </div>
                 <div className="update-actions">
@@ -1283,12 +1814,17 @@ export const SettingsApp: React.FC = () => {
             </div>
 
             <div className="setting-group-label">数据管理</div>
-            <div className="setting-group-card">
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">桌面备份图标目录（本地收纳仓）</div>
-                  <div className="setting-desc">
-                    打开本地 vault 收纳目录，随时查看拖入分区后安全备份的全部桌面图标与文件
+            <div className="setting-card-list">
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <FolderOpen size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">桌面备份图标目录（本地收纳仓）</div>
+                    <div className="setting-desc">
+                      打开本地 vault 收纳目录，随时查看拖入分区后安全备份的全部桌面图标与文件
+                    </div>
                   </div>
                 </div>
                 <button
@@ -1298,14 +1834,17 @@ export const SettingsApp: React.FC = () => {
                   <FolderOpen size={14} /> 打开备份目录
                 </button>
               </div>
-            </div>
 
-            <div className="setting-group-card danger-card" style={{ marginTop: 12 }}>
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">清空所有分区</div>
-                  <div className="setting-desc">
-                    恢复为空白初始状态，并将已收纳的桌面文件全部安全还原回桌面
+              <div className="setting-card danger-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon danger-icon">
+                    <ShieldAlert size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">清空所有分区</div>
+                    <div className="setting-desc">
+                      恢复为空白初始状态，并将已收纳的桌面文件全部安全还原回桌面
+                    </div>
                   </div>
                 </div>
                 <button
@@ -1331,10 +1870,15 @@ export const SettingsApp: React.FC = () => {
             <div className="setting-group-label">代理配置</div>
             <div className="setting-group-card">
               <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-title">启用网络代理</div>
-                  <div className="setting-desc">
-                    开启后，软件内检查更新和下载安装包将通过下方代理服务器连接 GitHub
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Globe size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">启用网络代理</div>
+                    <div className="setting-desc">
+                      开启后，软件内检查更新和下载安装包将通过下方代理服务器连接 GitHub
+                    </div>
                   </div>
                 </div>
                 <ToggleSwitch

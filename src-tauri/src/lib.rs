@@ -1,14 +1,19 @@
 mod desktop_layer;
+mod file_search;
 mod fs_ops;
+mod global_hotkey;
 mod native_drag;
 mod rules;
 mod shell_menu;
 mod updater;
 
 use desktop_layer::{HitRect, HitTestState, OverlayBounds};
+use file_search::{SearchEngineState, SearchIndexStatus, SearchResponse};
 use fs_ops::{DesktopItem, FsWatcherState};
+use global_hotkey::GlobalHotkeyState;
 use native_drag::NativeDragResult;
 use rules::AppConfig;
+use std::collections::HashSet;
 use updater::UpdateInfo;
 use std::path::PathBuf;
 use tauri::{
@@ -179,16 +184,18 @@ async fn show_native_context_menu(
     app: AppHandle,
     path: String,
     allow_eject: bool,
+    window_label: Option<String>,
 ) -> Result<String, String> {
+    let label = window_label.unwrap_or_else(|| "main".to_string());
     #[cfg(windows)]
     let owner_hwnd: isize = app
-        .get_webview_window("main")
+        .get_webview_window(&label)
         .and_then(|w| w.hwnd().ok())
         .map(|h| h.0 as isize)
         .unwrap_or(0);
     #[cfg(not(windows))]
     let owner_hwnd: isize = {
-        let _ = &app;
+        let _ = (&app, &label);
         0
     };
 
@@ -210,12 +217,15 @@ fn load_app_config(app: AppHandle) -> AppConfig {
 }
 
 fn apply_settings_window_theme(app: &AppHandle, theme_mode: &str) {
+    let theme = match theme_mode {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    };
     if let Some(win) = app.get_webview_window("settings") {
-        let theme = match theme_mode {
-            "light" => Some(tauri::Theme::Light),
-            "dark" => Some(tauri::Theme::Dark),
-            _ => None,
-        };
+        let _ = win.set_theme(theme);
+    }
+    if let Some(win) = app.get_webview_window("search") {
         let _ = win.set_theme(theme);
     }
 }
@@ -225,13 +235,131 @@ fn save_app_config(
     app: AppHandle,
     config: AppConfig,
     hit_state: State<HitTestState>,
+    search_state: State<SearchEngineState>,
 ) -> Result<(), String> {
     rules::save_config(&app, &config)?;
     desktop_layer::set_overlay_always_on_bottom(&app, &hit_state, config.always_on_bottom);
     desktop_layer::set_double_click_hide_enabled(config.double_click_hide_desktop);
     apply_settings_window_theme(&app, &config.theme_mode);
+    search_state.sync_roots_with_config(&app, &config.search_index_roots);
     let _ = app.emit("config-updated", &config);
     Ok(())
+}
+
+#[tauri::command]
+async fn search_files(
+    app: AppHandle,
+    query: String,
+    filter_kind: Option<String>,
+    limit: Option<usize>,
+    search_state: State<'_, SearchEngineState>,
+) -> Result<SearchResponse, String> {
+    let cfg = rules::load_config(&app);
+    let enabled_ids: HashSet<String> = cfg
+        .search_index_roots
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.id.clone())
+        .collect();
+    let engine = search_state.inner().clone();
+    let kind = filter_kind.unwrap_or_else(|| "all".to_string());
+    let max_items = limit.unwrap_or(80);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.search(&query, &enabled_ids, &kind, max_items)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_search_index_status(search_state: State<SearchEngineState>) -> SearchIndexStatus {
+    search_state.get_status()
+}
+
+#[tauri::command]
+fn rebuild_search_index(
+    app: AppHandle,
+    root_id: Option<String>,
+    search_state: State<SearchEngineState>,
+) {
+    let cfg = rules::load_config(&app);
+    if let Some(id) = root_id {
+        if let Some(root) = cfg.search_index_roots.into_iter().find(|r| r.id == id) {
+            search_state.rebuild_root_async(app, root);
+        }
+    } else {
+        search_state.rebuild_all_async(app, cfg.search_index_roots);
+    }
+}
+
+#[tauri::command]
+fn update_search_hotkey(
+    enabled: bool,
+    shortcut: String,
+    hotkey_state: State<GlobalHotkeyState>,
+) -> Result<(), String> {
+    global_hotkey::update_global_hotkey(&hotkey_state, enabled, shortcut)
+}
+
+#[tauri::command]
+fn open_search_window(app: AppHandle) {
+    global_hotkey::show_search_window(&app);
+}
+
+#[tauri::command]
+fn hide_search_window(app: AppHandle) {
+    global_hotkey::hide_search_window(&app);
+}
+
+#[tauri::command]
+fn start_search_window_drag(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("search") {
+        win.start_dragging().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_search_always_on_top(app: AppHandle, always_on_top: bool) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("search") {
+        win.set_always_on_top(always_on_top)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_settings_tab(app: AppHandle, tab: String) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit("settings-navigate", tab);
+    }
+}
+
+#[tauri::command]
+fn get_quick_index_presets() -> Vec<(String, String)> {
+    let mut list = Vec::new();
+    if let Some(p) = dirs::desktop_dir() {
+        list.push(("桌面".to_string(), p.to_string_lossy().to_string()));
+    }
+    if let Some(p) = dirs::document_dir() {
+        list.push(("文档".to_string(), p.to_string_lossy().to_string()));
+    }
+    if let Some(p) = dirs::download_dir() {
+        list.push(("下载".to_string(), p.to_string_lossy().to_string()));
+    }
+    #[cfg(windows)]
+    {
+        for letter in ['C', 'D', 'E', 'F', 'G'] {
+            let drive = format!("{}:\\", letter);
+            if std::path::Path::new(&drive).exists() {
+                list.push((format!("本地磁盘 ({}:)", letter), drive));
+            }
+        }
+    }
+    list
 }
 
 #[tauri::command]
@@ -356,6 +484,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(HitTestState::default())
         .manage(FsWatcherState::default())
+        .manage(SearchEngineState::default())
+        .manage(GlobalHotkeyState::default())
         .setup(|app| {
             let app_handle = app.handle().clone();
             let config = rules::load_config(&app_handle);
@@ -381,17 +511,38 @@ pub fn run() {
             let fs_state = app.state::<FsWatcherState>();
             fs_ops::init_fs_watcher(app_handle.clone(), &fs_state, mapped_dirs);
 
+            let search_state = app.state::<SearchEngineState>();
+            search_state.load_cache_and_sync(app_handle.clone(), config.search_index_roots.clone());
+
+            let hotkey_state = app.state::<GlobalHotkeyState>();
+            global_hotkey::init_global_hotkey(
+                app_handle.clone(),
+                &hotkey_state,
+                config.search_enabled,
+                config.search_hotkey.clone(),
+            );
+
             if config.hide_native_icons {
                 let _ = desktop_layer::set_native_icons_visible(false);
             }
 
             // Setup System Tray Icon
+            let open_search_item =
+                MenuItem::with_id(app, "open_search", "全局搜索文件", true, None::<&str>)?;
             let open_main_item =
                 MenuItem::with_id(app, "open_settings", "打开控制中心", true, None::<&str>)?;
             let show_overlay_item =
                 MenuItem::with_id(app, "show_overlay", "刷新桌面分区", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_main_item, &show_overlay_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open_search_item,
+                    &open_main_item,
+                    &show_overlay_item,
+                    &quit_item,
+                ],
+            )?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
@@ -412,6 +563,9 @@ pub fn run() {
                     }
                 })
                 .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open_search" => {
+                        global_hotkey::show_search_window(app);
+                    }
                     "open_settings" => {
                         if let Some(win) = app.get_webview_window("settings") {
                             let _ = win.unminimize();
@@ -445,8 +599,8 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                if window.label() == "settings" {
-                    // Hide settings window to tray instead of exiting the desktop overlay
+                if window.label() == "settings" || window.label() == "search" {
+                    // Hide settings/search window instead of exiting the desktop overlay
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -495,6 +649,16 @@ pub fn run() {
             check_for_updates,
             test_network_proxy,
             download_and_install_update,
+            search_files,
+            get_search_index_status,
+            rebuild_search_index,
+            update_search_hotkey,
+            open_search_window,
+            hide_search_window,
+            start_search_window_drag,
+            set_search_always_on_top,
+            open_settings_tab,
+            get_quick_index_presets,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
