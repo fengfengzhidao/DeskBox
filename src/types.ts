@@ -6,6 +6,7 @@ export interface DesktopItem {
   is_shortcut: boolean;
   source: string;
   icon_base64: string | null;
+  is_thumbnail?: boolean;
   size: number;
   modified_ms: number;
 }
@@ -38,6 +39,53 @@ export interface Fence {
   sort_order?: SortOrder | null;
   sort_dirs_first?: boolean | null;
   auto_sort?: boolean;
+  hidden?: boolean;
+}
+
+export interface FenceLayoutEntry {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  collapsed: boolean;
+}
+
+export interface DisplayLayoutProfile {
+  fingerprint: string;
+  label: string;
+  updated_ms: number;
+  layouts: FenceLayoutEntry[];
+}
+
+export interface SceneFenceState {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  collapsed: boolean;
+  hidden: boolean;
+  locked?: boolean | null;
+  view_mode?: "grid" | "list" | null;
+  icon_size?: number | null;
+  theme?: string | null;
+  active_tab_id?: string | null;
+}
+
+export interface LayoutSnapshot {
+  id: string;
+  name: string;
+  description: string;
+  created_ms: number;
+  updated_ms: number;
+  fences_hidden: boolean;
+  hide_native_icons: boolean;
+  fence_opacity: number;
+  theme_mode: ThemeMode;
+  hide_fence_controls?: boolean | null;
+  icon_size?: number | null;
+  fence_states: SceneFenceState[];
 }
 
 export interface OrganizeRule {
@@ -81,6 +129,10 @@ export interface SearchResultItem {
   is_dir: boolean;
   size: number;
   modified_ms: number;
+  kind?: "file" | "folder" | "app" | "fence" | "calc";
+  subtitle?: string | null;
+  fence_id?: string | null;
+  tab_id?: string | null;
 }
 
 export interface SearchResponse {
@@ -110,6 +162,32 @@ export interface AppConfig {
   search_enabled?: boolean;
   search_hotkey?: string;
   search_index_roots?: SearchIndexRoot[];
+  show_media_thumbnails?: boolean;
+  auto_switch_display_layout?: boolean;
+  display_layouts?: DisplayLayoutProfile[];
+  layout_snapshots?: LayoutSnapshot[];
+  active_snapshot_id?: string | null;
+}
+
+export interface FilePreviewDirEntry {
+  name: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface FilePreviewData {
+  kind: "image" | "video" | "audio" | "text" | "pdf" | "dir" | "binary";
+  name: string;
+  path: string;
+  ext: string;
+  size: number;
+  modified_ms: number;
+  text_content?: string | null;
+  text_truncated?: boolean;
+  line_count?: number | null;
+  dir_entries?: FilePreviewDirEntry[];
+  dir_total_count?: number | null;
+  thumbnail_base64?: string | null;
 }
 
 export interface HitRect {

@@ -3,6 +3,8 @@ mod file_search;
 mod fs_ops;
 mod global_hotkey;
 mod native_drag;
+mod pinyin;
+mod preview;
 mod rules;
 mod shell_menu;
 mod updater;
@@ -12,6 +14,7 @@ use file_search::{SearchEngineState, SearchIndexStatus, SearchResponse};
 use fs_ops::{DesktopItem, FsWatcherState};
 use global_hotkey::GlobalHotkeyState;
 use native_drag::NativeDragResult;
+use preview::FilePreviewData;
 use rules::AppConfig;
 use std::collections::HashSet;
 use updater::UpdateInfo;
@@ -25,13 +28,13 @@ use tauri::{
 #[tauri::command]
 fn get_desktop_items(app: AppHandle) -> Vec<DesktopItem> {
     let cfg = rules::load_config(&app);
-    fs_ops::list_desktop_items(cfg.show_shortcut_arrow)
+    fs_ops::list_desktop_items(cfg.show_shortcut_arrow, cfg.show_media_thumbnails)
 }
 
 #[tauri::command]
 fn get_items_by_paths(app: AppHandle, paths: Vec<String>) -> Vec<DesktopItem> {
     let cfg = rules::load_config(&app);
-    fs_ops::list_items_by_paths(&paths, cfg.show_shortcut_arrow)
+    fs_ops::list_items_by_paths(&paths, cfg.show_shortcut_arrow, cfg.show_media_thumbnails)
 }
 
 #[tauri::command]
@@ -43,7 +46,29 @@ fn get_mapped_folder_items(
     let cfg = rules::load_config(&app);
     let path = PathBuf::from(&folder_path);
     fs_ops::watch_extra_dir(&watcher_state, &path);
-    fs_ops::list_directory_items(&path, "mapped", cfg.show_shortcut_arrow)
+    fs_ops::list_directory_items(
+        &path,
+        "mapped",
+        cfg.show_shortcut_arrow,
+        cfg.show_media_thumbnails,
+    )
+}
+
+#[tauri::command]
+async fn read_file_preview(path: String) -> Result<FilePreviewData, String> {
+    tauri::async_runtime::spawn_blocking(move || preview::read_file_preview(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn focus_fence_in_overlay(app: AppHandle, fence_id: String, tab_id: Option<String>) {
+    #[derive(serde::Serialize, Clone)]
+    struct FocusFencePayload {
+        fence_id: String,
+        tab_id: Option<String>,
+    }
+    let _ = app.emit("focus-fence", FocusFencePayload { fence_id, tab_id });
 }
 
 #[tauri::command]
@@ -264,8 +289,9 @@ async fn search_files(
     let engine = search_state.inner().clone();
     let kind = filter_kind.unwrap_or_else(|| "all".to_string());
     let max_items = limit.unwrap_or(80);
+    let fences = cfg.fences;
     tauri::async_runtime::spawn_blocking(move || {
-        engine.search(&query, &enabled_ids, &kind, max_items)
+        engine.search(&query, &enabled_ids, &kind, max_items, &fences)
     })
     .await
     .map_err(|e| e.to_string())
@@ -528,7 +554,9 @@ pub fn run() {
 
             // Setup System Tray Icon
             let open_search_item =
-                MenuItem::with_id(app, "open_search", "全局搜索文件", true, None::<&str>)?;
+                MenuItem::with_id(app, "open_search", "全局搜索 / 启动器", true, None::<&str>)?;
+            let open_scenes_item =
+                MenuItem::with_id(app, "open_scenes", "布局快照与场景", true, None::<&str>)?;
             let open_main_item =
                 MenuItem::with_id(app, "open_settings", "打开控制中心", true, None::<&str>)?;
             let show_overlay_item =
@@ -538,6 +566,7 @@ pub fn run() {
                 app,
                 &[
                     &open_search_item,
+                    &open_scenes_item,
                     &open_main_item,
                     &show_overlay_item,
                     &quit_item,
@@ -565,6 +594,14 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open_search" => {
                         global_hotkey::show_search_window(app);
+                    }
+                    "open_scenes" => {
+                        if let Some(win) = app.get_webview_window("settings") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                            let _ = app.emit("settings-navigate", "scenes");
+                        }
                     }
                     "open_settings" => {
                         if let Some(win) = app.get_webview_window("settings") {
@@ -616,6 +653,8 @@ pub fn run() {
             get_desktop_items,
             get_items_by_paths,
             get_mapped_folder_items,
+            read_file_preview,
+            focus_fence_in_overlay,
             open_item,
             stash_desktop_file,
             restore_to_desktop,

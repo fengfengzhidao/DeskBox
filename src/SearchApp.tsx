@@ -2,7 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  AppWindow,
+  Calculator,
   Copy,
+  Eye,
   File,
   FileArchive,
   FileAudio,
@@ -14,12 +17,14 @@ import {
   Folder,
   FolderOpen,
   GripHorizontal,
+  LayoutGrid,
   Pin,
   RefreshCw,
   Search,
   Settings,
   X,
 } from "lucide-react";
+import { QuickLookItemRef, QuickLookModal } from "./components/QuickLookModal";
 import {
   AppConfig,
   SearchIndexStatus,
@@ -29,7 +34,7 @@ import {
 } from "./types";
 import { useResolvedTheme } from "./utils/systemTheme";
 
-type FilterKind = "all" | "file" | "folder";
+type FilterKind = "all" | "app" | "file" | "folder";
 
 function formatFileSize(bytes: number): string {
   if (bytes <= 0) return "";
@@ -50,6 +55,15 @@ function formatModifiedDate(ms: number): string {
 }
 
 function getFileIcon(item: SearchResultItem) {
+  if (item.kind === "calc") {
+    return <Calculator size={18} className="search-icon-calc" />;
+  }
+  if (item.kind === "fence") {
+    return <LayoutGrid size={18} className="search-icon-fence" />;
+  }
+  if (item.kind === "app") {
+    return <AppWindow size={18} className="search-icon-app" />;
+  }
   if (item.is_dir) {
     return <Folder size={18} className="search-icon-folder" />;
   }
@@ -137,6 +151,10 @@ export const SearchApp: React.FC = () => {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const [pinned, setPinned] = useState(false);
+  const [quickLook, setQuickLook] = useState<{
+    items: QuickLookItemRef[];
+    index: number;
+  } | null>(null);
   const [fallbackMenu, setFallbackMenu] = useState<{
     x: number;
     y: number;
@@ -146,6 +164,12 @@ export const SearchApp: React.FC = () => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const searchSeqRef = useRef(0);
+  const dragStartRef = useRef<{
+    x: number;
+    y: number;
+    item: SearchResultItem;
+    started: boolean;
+  } | null>(null);
 
   const themeMode: ThemeMode = config?.theme_mode ?? "system";
   const resolvedTheme = useResolvedTheme(themeMode);
@@ -273,12 +297,96 @@ export const SearchApp: React.FC = () => {
       );
   }, [settledQuery]);
 
-  const handleOpenItem = useCallback(async (item: SearchResultItem) => {
+  const handleCopyPath = useCallback(async (path: string) => {
     try {
-      await invoke("open_item", { path: item.path });
-    } catch (err) {
-      console.error("Failed to open item:", err);
+      await navigator.clipboard.writeText(path);
+      setCopiedPath(path);
+      window.setTimeout(() => setCopiedPath(null), 1500);
+    } catch {
+      // ignore clipboard errors
     }
+  }, []);
+
+  const handleOpenItem = useCallback(
+    async (item: SearchResultItem) => {
+      try {
+        if (item.kind === "calc") {
+          await handleCopyPath(item.path);
+          return;
+        }
+        if (item.kind === "fence" && item.fence_id) {
+          await invoke("focus_fence_in_overlay", {
+            fenceId: item.fence_id,
+            tabId: item.tab_id ?? null,
+          });
+          if (!pinned) {
+            await invoke("hide_search_window");
+          }
+          return;
+        }
+        await invoke("open_item", { path: item.path });
+      } catch (err) {
+        console.error("Failed to open item:", err);
+      }
+    },
+    [handleCopyPath, pinned]
+  );
+
+  const handleOpenQuickLook = useCallback(
+    (item: SearchResultItem) => {
+      if (item.kind === "calc" || item.kind === "fence") return;
+      const previewable = response.items.filter(
+        (it) => it.kind !== "calc" && it.kind !== "fence"
+      );
+      const idx = previewable.findIndex((it) => it.path === item.path);
+      if (idx < 0) return;
+      setQuickLook({
+        items: previewable.map((it) => ({ name: it.name, path: it.path })),
+        index: idx,
+      });
+    },
+    [response.items]
+  );
+
+  const handleRowMouseDown = useCallback(
+    (e: React.MouseEvent, item: SearchResultItem) => {
+      if (e.button !== 0) return;
+      if (item.kind === "calc" || item.kind === "fence") return;
+      const target = e.target as HTMLElement;
+      if (target.closest("button")) return;
+      dragStartRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        item,
+        started: false,
+      };
+    },
+    []
+  );
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const ds = dragStartRef.current;
+      if (!ds || ds.started) return;
+      const dist = Math.hypot(e.clientX - ds.x, e.clientY - ds.y);
+      if (dist >= 7) {
+        ds.started = true;
+        const pathToDrag = ds.item.path;
+        dragStartRef.current = null;
+        invoke("start_native_file_drag", { paths: [pathToDrag] }).catch(
+          console.error
+        );
+      }
+    };
+    const onUp = () => {
+      dragStartRef.current = null;
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
   }, []);
 
   const handleRevealItem = useCallback(async (item: SearchResultItem) => {
@@ -313,6 +421,9 @@ export const SearchApp: React.FC = () => {
       e.stopPropagation();
       setSelectedIndex(idx);
       setFallbackMenu(null);
+      if (item.kind === "calc" || item.kind === "fence") {
+        return;
+      }
       try {
         await invoke<string>("show_native_context_menu", {
           path: item.path,
@@ -331,23 +442,22 @@ export const SearchApp: React.FC = () => {
     []
   );
 
-  const handleCopyPath = useCallback(async (path: string) => {
-    try {
-      await navigator.clipboard.writeText(path);
-      setCopiedPath(path);
-      window.setTimeout(() => setCopiedPath(null), 1500);
-    } catch {
-      // ignore clipboard errors
-    }
-  }, []);
-
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (quickLook) return;
     if (e.key === "Escape") {
       e.preventDefault();
       if (query.length > 0) {
         setQuery("");
       } else {
         invoke("hide_search_window").catch(console.error);
+      }
+      return;
+    }
+    if ((e.altKey && e.key.toLowerCase() === "p") || (e.ctrlKey && e.code === "Space")) {
+      const target = response.items[selectedIndex];
+      if (target && target.kind !== "calc" && target.kind !== "fence") {
+        e.preventDefault();
+        handleOpenQuickLook(target);
       }
       return;
     }
@@ -372,7 +482,9 @@ export const SearchApp: React.FC = () => {
       const target = response.items[selectedIndex];
       if (!target) return;
       if (e.ctrlKey || e.metaKey) {
-        handleRevealItem(target);
+        if (target.kind !== "calc" && target.kind !== "fence") {
+          handleRevealItem(target);
+        }
       } else {
         handleOpenItem(target);
       }
@@ -402,7 +514,7 @@ export const SearchApp: React.FC = () => {
       >
         <div className="search-titlebar-left">
           <GripHorizontal size={14} className="search-drag-grip" />
-          <span>DeskBox 全局搜索</span>
+          <span>DeskBox 全局搜索 & 启动器</span>
         </div>
         <div className="search-titlebar-actions">
           <button
@@ -438,7 +550,7 @@ export const SearchApp: React.FC = () => {
           autoFocus
           type="text"
           className="search-bar-input"
-          placeholder="全局搜索文件与文件夹... 支持空格分词、ext:pdf"
+          placeholder="搜索文件、应用、分区，或输入拼音首字母 / 算式 (如 128*3.5)..."
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -458,6 +570,7 @@ export const SearchApp: React.FC = () => {
           {(
             [
               { id: "all", label: "全部" },
+              { id: "app", label: "应用" },
               { id: "file", label: "文件" },
               { id: "folder", label: "文件夹" },
             ] as const
@@ -482,29 +595,48 @@ export const SearchApp: React.FC = () => {
         {response.items.length > 0 ? (
           response.items.map((item, idx) => {
             const isActive = idx === selectedIndex;
+            const isSpecial = item.kind === "calc" || item.kind === "fence";
             return (
               <div
-                key={item.path}
+                key={`${item.kind ?? "file"}-${item.path}`}
                 data-result-idx={idx}
-                className={`search-result-row ${isActive ? "active" : ""}`}
+                className={`search-result-row ${isActive ? "active" : ""} ${
+                  item.kind === "calc" ? "search-row-calc" : ""
+                }`}
                 onClick={() => setSelectedIndex(idx)}
+                onMouseDown={(e) => handleRowMouseDown(e, item)}
                 onDoubleClick={() => handleOpenItem(item)}
                 onContextMenu={(e) => handleRowContextMenu(e, item, idx)}
               >
                 <div className="search-result-icon">{getFileIcon(item)}</div>
                 <div className="search-result-main">
                   <div className="search-result-name">
-                    {highlightText(item.name, highlightTerms)}
+                    {item.kind === "calc" ? (
+                      <span className="search-calc-value">{item.name}</span>
+                    ) : (
+                      highlightText(item.name, highlightTerms)
+                    )}
+                    {item.kind === "app" && (
+                      <span className="search-kind-badge app">应用</span>
+                    )}
+                    {item.kind === "fence" && (
+                      <span className="search-kind-badge fence">分区</span>
+                    )}
+                    {item.kind === "calc" && (
+                      <span className="search-kind-badge calc">
+                        {copiedPath === item.path ? "已复制" : "计算器"}
+                      </span>
+                    )}
                   </div>
                   <div className="search-result-path" title={item.path}>
-                    {item.parent_dir}
+                    {item.subtitle || item.parent_dir}
                   </div>
                 </div>
                 <div className="search-result-meta">
-                  {!item.is_dir && item.size > 0 && (
+                  {!isSpecial && !item.is_dir && item.size > 0 && (
                     <span>{formatFileSize(item.size)}</span>
                   )}
-                  {item.modified_ms > 0 && (
+                  {!isSpecial && item.modified_ms > 0 && (
                     <span>{formatModifiedDate(item.modified_ms)}</span>
                   )}
                 </div>
@@ -512,17 +644,32 @@ export const SearchApp: React.FC = () => {
                   className="search-result-actions"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <button
-                    className="search-row-action-btn"
-                    title="打开所在文件夹 (Ctrl+Enter)"
-                    onClick={() => handleRevealItem(item)}
-                  >
-                    <FolderOpen size={14} />
-                  </button>
+                  {!isSpecial && (
+                    <button
+                      className="search-row-action-btn"
+                      title="快速预览 (Ctrl+Space / Alt+P)"
+                      onClick={() => handleOpenQuickLook(item)}
+                    >
+                      <Eye size={14} />
+                    </button>
+                  )}
+                  {!isSpecial && (
+                    <button
+                      className="search-row-action-btn"
+                      title="打开所在文件夹 (Ctrl+Enter)"
+                      onClick={() => handleRevealItem(item)}
+                    >
+                      <FolderOpen size={14} />
+                    </button>
+                  )}
                   <button
                     className="search-row-action-btn"
                     title={
-                      copiedPath === item.path ? "已复制路径" : "复制完整路径"
+                      copiedPath === item.path
+                        ? "已复制"
+                        : item.kind === "calc"
+                          ? "复制计算结果"
+                          : "复制完整路径"
                     }
                     onClick={() => handleCopyPath(item.path)}
                   >
@@ -555,9 +702,9 @@ export const SearchApp: React.FC = () => {
         ) : query.trim().length === 0 ? (
           <div className="search-empty-box">
             <Search size={28} opacity={0.32} />
-            <div className="search-empty-title">输入关键词开始全局搜索</div>
+            <div className="search-empty-title">输入关键词、拼音首字母或数学算式</div>
             <div className="search-empty-desc">
-              支持空格分词、ext:pdf 扩展名筛选、folder: 仅搜文件夹，输入 \ 可按路径搜索
+              支持搜文件/应用/桌面分区、拼音首字母（如 wx / xmwd）、ext:pdf、直接拖拽文件到外部软件、Ctrl+Space 快速预览
             </div>
           </div>
         ) : (
@@ -594,15 +741,30 @@ export const SearchApp: React.FC = () => {
           )}
         </div>
         <div className="search-footer-right">
-          <span>双击/Enter 打开</span>
+          <span>Enter 打开</span>
           <span>·</span>
-          <span>Ctrl+Enter 定位</span>
+          <span>Ctrl+Space 预览</span>
           <span>·</span>
-          <span>右键 菜单</span>
+          <span>拖动可拖出</span>
           <span>·</span>
           <span>Esc 关闭</span>
         </div>
       </div>
+
+      {quickLook && (
+        <QuickLookModal
+          items={quickLook.items}
+          currentIndex={quickLook.index}
+          onChangeIndex={(idx) =>
+            setQuickLook((prev) => (prev ? { ...prev, index: idx } : null))
+          }
+          onClose={() => {
+            setQuickLook(null);
+            inputRef.current?.focus();
+          }}
+          systemTheme={resolvedTheme}
+        />
+      )}
 
       {fallbackMenu && (
         <div

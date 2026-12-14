@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { FenceCard } from "./components/FenceCard";
 import { FenceModal } from "./components/FenceModal";
+import { QuickLookItemRef, QuickLookModal } from "./components/QuickLookModal";
 import {
   AppConfig,
   DesktopItem,
@@ -27,6 +28,11 @@ import {
   HitRect,
   OverlayBounds,
 } from "./types";
+import {
+  applyDisplayLayoutProfile,
+  computeDisplayTopology,
+  upsertDisplayLayoutProfile,
+} from "./utils/layout";
 import { buildTabLookup, findMatchingRule } from "./utils/organize";
 import {
   clampFenceToViewport,
@@ -108,6 +114,19 @@ export const App: React.FC = () => {
     null
   );
   const [modalFenceId, setModalFenceId] = useState<string | null>(null);
+  const [quickLook, setQuickLook] = useState<{
+    items: QuickLookItemRef[];
+    index: number;
+  } | null>(null);
+  const [highlightedFenceId, setHighlightedFenceId] = useState<string | null>(
+    null
+  );
+  const highlightTimerRef = useRef<number | null>(null);
+  const [layoutToast, setLayoutToast] = useState<string | null>(null);
+  const layoutToastTimerRef = useRef<number | null>(null);
+  const lastTopologyRef = useRef<{ fingerprint: string; label: string } | null>(
+    null
+  );
   const [moveProgress, setMoveProgress] = useState<FileMoveProgress | null>(null);
   const moveProgressTimerRef = useRef<number | null>(null);
   const [overlayBounds, setOverlayBounds] = useState<OverlayBounds>(() => ({
@@ -396,6 +415,50 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (
+        e.code === "Space" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !quickLook &&
+        !modalFenceId &&
+        selection &&
+        selection.paths.length > 0
+      ) {
+        e.preventDefault();
+        const latestCfg = configRef.current;
+        const targetPath = selection.paths[0];
+        if (!latestCfg || !targetPath) return;
+        const fence = latestCfg.fences.find((f) => f.id === selection.fenceId);
+        const tab =
+          fence?.tabs.find((t) => t.id === fence.active_tab_id) ??
+          fence?.tabs[0];
+        let refList: QuickLookItemRef[] = [];
+        if (tab) {
+          if (tab.mapped_path) {
+            const list = mappedItems[tab.id] ?? [];
+            refList = list.map((it) => ({ name: it.name, path: it.path }));
+          } else {
+            refList = tab.item_paths.map((p) => {
+              const found =
+                desktopItems.find((d) => d.path === p) ?? extraItems[p];
+              const fallbackName = p.split(/[\\/]/).pop() || p;
+              return { name: found?.name ?? fallbackName, path: p };
+            });
+          }
+        }
+        let idx = refList.findIndex(
+          (r) => r.path.toLowerCase() === targetPath.toLowerCase()
+        );
+        if (idx < 0) {
+          const fallbackName = targetPath.split(/[\\/]/).pop() || targetPath;
+          refList = [{ name: fallbackName, path: targetPath }];
+          idx = 0;
+        }
+        setQuickLook({ items: refList, index: idx });
+        return;
+      }
+
       if (e.key === "Delete" && selection && selection.paths.length > 0) {
         e.preventDefault();
         const delPaths = [...selection.paths];
@@ -586,7 +649,8 @@ export const App: React.FC = () => {
           bodyMenu ||
           pointerDrag ||
           openPopoverFenceId ||
-          modalFenceId
+          modalFenceId ||
+          quickLook
       ),
     }).catch(console.error);
     if (!contextMenu && !fenceMenu && !tabMenu && !bodyMenu) return;
@@ -614,6 +678,7 @@ export const App: React.FC = () => {
     pointerDrag,
     openPopoverFenceId,
     modalFenceId,
+    quickLook,
   ]);
 
   // Listen to native OS file drag-and-drop onto desktop fences
@@ -824,12 +889,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     const unlistenCfg = listen<AppConfig>("config-updated", (event) => {
       const prevArrow = configRef.current?.show_shortcut_arrow ?? true;
+      const prevThumb = configRef.current?.show_media_thumbnails ?? true;
       const nextCfg = event.payload;
       const nextArrow = nextCfg.show_shortcut_arrow ?? true;
+      const nextThumb = nextCfg.show_media_thumbnails ?? true;
       setConfig(nextCfg);
       configRef.current = nextCfg;
 
-      if (prevArrow !== nextArrow) {
+      if (prevArrow !== nextArrow || prevThumb !== nextThumb) {
         refreshAllFiles(nextCfg);
         return;
       }
@@ -915,6 +982,51 @@ export const App: React.FC = () => {
       }
     );
 
+    const unlistenFocusFence = listen<{
+      fence_id: string;
+      tab_id?: string | null;
+    }>("focus-fence", (event) => {
+      const { fence_id, tab_id } = event.payload;
+      const latest = configRef.current;
+      if (!latest) return;
+      const target = latest.fences.find((f) => f.id === fence_id);
+      if (!target) return;
+
+      const needsUpdate =
+        latest.fences_hidden ||
+        target.hidden ||
+        target.collapsed ||
+        (tab_id && target.active_tab_id !== tab_id);
+
+      if (needsUpdate) {
+        const nextFences = latest.fences.map((f) =>
+          f.id === fence_id
+            ? {
+                ...f,
+                hidden: false,
+                collapsed: false,
+                active_tab_id: tab_id || f.active_tab_id,
+              }
+            : f
+        );
+        persistConfig({
+          ...latest,
+          fences_hidden: false,
+          fences: nextFences,
+        });
+      }
+
+      setActiveFenceId(fence_id);
+      setHighlightedFenceId(fence_id);
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedFenceId(null);
+        highlightTimerRef.current = null;
+      }, 2200);
+    });
+
     return () => {
       unlistenCfg.then((u) => u());
       unlistenFs.then((u) => u());
@@ -922,6 +1034,7 @@ export const App: React.FC = () => {
       unlistenDesktopClick.then((u) => u());
       unlistenDblClick.then((u) => u());
       unlistenMoveProgress.then((u) => u());
+      unlistenFocusFence.then((u) => u());
       window.removeEventListener("blur", onWindowBlur);
       if (moveProgressTimerRef.current !== null) {
         window.clearTimeout(moveProgressTimerRef.current);
@@ -929,19 +1042,97 @@ export const App: React.FC = () => {
       if (autoOrganizeTimerRef.current !== null) {
         window.clearTimeout(autoOrganizeTimerRef.current);
       }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      if (layoutToastTimerRef.current !== null) {
+        window.clearTimeout(layoutToastTimerRef.current);
+      }
     };
   }, [persistConfig, refreshAllFiles, runAutoOrganize]);
 
   // Track overlay viewport & multi-monitor layout changes (e.g. DPI, resolution, monitor plug/unplug)
   useEffect(() => {
     let cancelled = false;
+
+    const handleBoundsUpdate = (bounds: OverlayBounds) => {
+      if (cancelled || bounds.width <= 0 || bounds.height <= 0) return;
+      setOverlayBounds(bounds);
+
+      const nextTopo = computeDisplayTopology(bounds);
+      const prevTopo = lastTopologyRef.current;
+      lastTopologyRef.current = nextTopo;
+
+      const latest = configRef.current;
+      if (!latest || latest.fences.length === 0) return;
+
+      if (!prevTopo) {
+        // First valid bounds after startup: ensure current topology is recorded if missing
+        const exists = (latest.display_layouts ?? []).some(
+          (p) => p.fingerprint === nextTopo.fingerprint
+        );
+        if (!exists && (latest.auto_switch_display_layout ?? true)) {
+          const updatedProfiles = upsertDisplayLayoutProfile(
+            latest.display_layouts,
+            nextTopo.fingerprint,
+            nextTopo.label,
+            latest.fences
+          );
+          persistConfig({ ...latest, display_layouts: updatedProfiles });
+        }
+        return;
+      }
+
+      if (prevTopo.fingerprint !== nextTopo.fingerprint) {
+        if (latest.auto_switch_display_layout === false) return;
+
+        // 1. Save outgoing topology layout before switching
+        const profilesWithOld = upsertDisplayLayoutProfile(
+          latest.display_layouts,
+          prevTopo.fingerprint,
+          prevTopo.label,
+          latest.fences
+        );
+
+        // 2. Restore saved layout for the incoming topology if available
+        const savedProfile = profilesWithOld.find(
+          (p) => p.fingerprint === nextTopo.fingerprint
+        );
+        if (savedProfile) {
+          const restoredFences = applyDisplayLayoutProfile(
+            latest.fences,
+            savedProfile,
+            bounds
+          );
+          persistConfig({
+            ...latest,
+            fences: restoredFences,
+            display_layouts: profilesWithOld,
+          });
+          setLayoutToast(`已自动切换至「${nextTopo.label}」桌面布局`);
+          if (layoutToastTimerRef.current !== null) {
+            window.clearTimeout(layoutToastTimerRef.current);
+          }
+          layoutToastTimerRef.current = window.setTimeout(() => {
+            setLayoutToast(null);
+            layoutToastTimerRef.current = null;
+          }, 2800);
+        } else {
+          // Record the new topology so future switches remember it
+          const profilesWithNew = upsertDisplayLayoutProfile(
+            profilesWithOld,
+            nextTopo.fingerprint,
+            nextTopo.label,
+            latest.fences
+          );
+          persistConfig({ ...latest, display_layouts: profilesWithNew });
+        }
+      }
+    };
+
     const syncOverlayBounds = () => {
       invoke<OverlayBounds>("get_overlay_bounds")
-        .then((bounds) => {
-          if (!cancelled && bounds.width > 0 && bounds.height > 0) {
-            setOverlayBounds(bounds);
-          }
-        })
+        .then((bounds) => handleBoundsUpdate(bounds))
         .catch(() => {});
     };
 
@@ -959,13 +1150,8 @@ export const App: React.FC = () => {
     const unlistenPromise = listen<OverlayBounds>(
       "overlay-bounds-changed",
       (event) => {
-        if (
-          !cancelled &&
-          event.payload &&
-          event.payload.width > 0 &&
-          event.payload.height > 0
-        ) {
-          setOverlayBounds(event.payload);
+        if (event.payload) {
+          handleBoundsUpdate(event.payload);
         }
       }
     );
@@ -975,21 +1161,23 @@ export const App: React.FC = () => {
       window.removeEventListener("resize", handleResize);
       unlistenPromise.then((fn) => fn()).catch(() => {});
     };
-  }, []);
+  }, [persistConfig]);
 
   // Ensure every fence stays within the visible monitor work areas visually
   // without overwriting persisted coordinates during transient startup sizing or monitor disconnect
   const visibleFences = useMemo(() => {
     if (!config) return [];
-    return config.fences.map((f) =>
-      clampFenceToViewport(
-        f,
-        overlayBounds.width,
-        overlayBounds.height,
-        overlayBounds.monitors,
-        overlayBounds.window_scale
-      )
-    );
+    return config.fences
+      .filter((f) => !f.hidden)
+      .map((f) =>
+        clampFenceToViewport(
+          f,
+          overlayBounds.width,
+          overlayBounds.height,
+          overlayBounds.monitors,
+          overlayBounds.window_scale
+        )
+      );
   }, [config, overlayBounds]);
 
   // Sync clickable hit-test regions to Rust (in overlay-local logical coordinates)
@@ -1251,9 +1439,27 @@ export const App: React.FC = () => {
   if (!config) return null;
 
   const handleUpdateFence = (updated: Fence) => {
+    const nextFences = config.fences.map((f) =>
+      f.id === updated.id ? updated : f
+    );
+    let nextDisplayLayouts = config.display_layouts;
+    if (
+      (config.auto_switch_display_layout ?? true) &&
+      overlayBoundsRef.current.width > 0
+    ) {
+      const topo = computeDisplayTopology(overlayBoundsRef.current);
+      lastTopologyRef.current = topo;
+      nextDisplayLayouts = upsertDisplayLayoutProfile(
+        config.display_layouts,
+        topo.fingerprint,
+        topo.label,
+        nextFences
+      );
+    }
     persistConfig({
       ...config,
-      fences: config.fences.map((f) => (f.id === updated.id ? updated : f)),
+      fences: nextFences,
+      display_layouts: nextDisplayLayouts,
     });
   };
 
@@ -2518,6 +2724,7 @@ export const App: React.FC = () => {
                 setModalFenceId(fenceId);
               }}
               onPopoverOpenChange={handlePopoverOpenChange}
+              highlighted={highlightedFenceId === fence.id}
             />
           );
         })}
@@ -2702,6 +2909,43 @@ export const App: React.FC = () => {
             />
           );
         })()}
+
+      {quickLook &&
+        (() => {
+          const primaryMon =
+            overlayBounds.monitors.find((m) => m.is_primary) ??
+            overlayBounds.monitors[0];
+          const overlayStyle: React.CSSProperties | undefined = primaryMon
+            ? {
+                left: primaryMon.x - overlayBounds.origin_x,
+                top: primaryMon.y - overlayBounds.origin_y,
+                width: primaryMon.width,
+                height: primaryMon.height,
+              }
+            : undefined;
+          return (
+            <QuickLookModal
+              items={quickLook.items}
+              currentIndex={quickLook.index}
+              onChangeIndex={(idx) =>
+                setQuickLook((prev) => (prev ? { ...prev, index: idx } : null))
+              }
+              onClose={() => setQuickLook(null)}
+              systemTheme={resolvedTheme}
+              overlayStyle={overlayStyle}
+            />
+          );
+        })()}
+
+      {layoutToast && (
+        <div
+          className={`layout-switch-toast ${
+            resolvedTheme === "light" ? "light" : ""
+          }`}
+        >
+          {layoutToast}
+        </div>
+      )}
 
       {contextMenu && (
         <div

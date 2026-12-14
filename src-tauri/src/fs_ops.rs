@@ -1,10 +1,10 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -17,6 +17,7 @@ pub struct DesktopItem {
     pub is_shortcut: bool,
     pub source: String,
     pub icon_base64: Option<String>,
+    pub is_thumbnail: bool,
     pub size: u64,
     pub modified_ms: u64,
 }
@@ -58,12 +59,15 @@ pub fn get_desktop_paths() -> Vec<(PathBuf, &'static str)> {
     paths
 }
 
-pub fn list_desktop_items(show_shortcut_arrow: bool) -> Vec<DesktopItem> {
+pub fn list_desktop_items(
+    show_shortcut_arrow: bool,
+    show_media_thumbnails: bool,
+) -> Vec<DesktopItem> {
     let mut result = Vec::new();
     let mut seen = HashSet::new();
 
     for (dir, source) in get_desktop_paths() {
-        for item in list_directory_items(&dir, source, show_shortcut_arrow) {
+        for item in list_directory_items(&dir, source, show_shortcut_arrow, show_media_thumbnails) {
             if seen.insert(item.path.to_lowercase()) {
                 result.push(item);
             }
@@ -72,10 +76,40 @@ pub fn list_desktop_items(show_shortcut_arrow: bool) -> Vec<DesktopItem> {
     result
 }
 
+fn is_media_thumbnail_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "bmp"
+            | "gif"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "avif"
+            | "svg"
+            | "mp4"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "wmv"
+            | "webm"
+            | "m4v"
+            | "flv"
+            | "ts"
+    )
+}
+
+static THUMB_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
 pub fn build_item_from_path(
     path: &Path,
     source: &str,
     show_shortcut_arrow: bool,
+    show_media_thumbnails: bool,
 ) -> Option<DesktopItem> {
     if !path.exists() {
         return None;
@@ -106,7 +140,6 @@ pub fn build_item_from_path(
         name
     };
     let path_str = path.to_string_lossy().to_string();
-    let icon_base64 = extract_icon_as_png_data_url(&path_str, show_shortcut_arrow);
     let (size, modified_ms) = match fs::metadata(path) {
         Ok(meta) => {
             let sz = if is_dir { 0 } else { meta.len() };
@@ -121,6 +154,30 @@ pub fn build_item_from_path(
         Err(_) => (0, 0),
     };
 
+    let mut is_thumbnail = false;
+    let icon_base64 = if show_media_thumbnails && !is_dir && is_media_thumbnail_ext(&ext) {
+        let cache_key = format!("{}|{}|{}", path_str.to_lowercase(), size, modified_ms);
+        let cache = THUMB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let cached = cache.lock().ok().and_then(|g| g.get(&cache_key).cloned());
+        if let Some(url) = cached {
+            is_thumbnail = true;
+            Some(url)
+        } else if let Some(url) = extract_file_thumbnail_data_url(&path_str, 128) {
+            is_thumbnail = true;
+            if let Ok(mut g) = cache.lock() {
+                if g.len() > 600 {
+                    g.clear();
+                }
+                g.insert(cache_key, url.clone());
+            }
+            Some(url)
+        } else {
+            extract_icon_as_png_data_url(&path_str, show_shortcut_arrow)
+        }
+    } else {
+        extract_icon_as_png_data_url(&path_str, show_shortcut_arrow)
+    };
+
     Some(DesktopItem {
         name: display_name,
         path: path_str,
@@ -129,15 +186,27 @@ pub fn build_item_from_path(
         is_shortcut,
         source: source.to_string(),
         icon_base64,
+        is_thumbnail,
         size,
         modified_ms,
     })
 }
 
-pub fn list_items_by_paths(paths: &[String], show_shortcut_arrow: bool) -> Vec<DesktopItem> {
+pub fn list_items_by_paths(
+    paths: &[String],
+    show_shortcut_arrow: bool,
+    show_media_thumbnails: bool,
+) -> Vec<DesktopItem> {
     paths
         .iter()
-        .filter_map(|p| build_item_from_path(Path::new(p), "external", show_shortcut_arrow))
+        .filter_map(|p| {
+            build_item_from_path(
+                Path::new(p),
+                "external",
+                show_shortcut_arrow,
+                show_media_thumbnails,
+            )
+        })
         .collect()
 }
 
@@ -145,6 +214,7 @@ pub fn list_directory_items(
     dir: &Path,
     source: &str,
     show_shortcut_arrow: bool,
+    show_media_thumbnails: bool,
 ) -> Vec<DesktopItem> {
     let mut items = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -152,7 +222,12 @@ pub fn list_directory_items(
     };
 
     for entry in entries.flatten() {
-        if let Some(item) = build_item_from_path(&entry.path(), source, show_shortcut_arrow) {
+        if let Some(item) = build_item_from_path(
+            &entry.path(),
+            source,
+            show_shortcut_arrow,
+            show_media_thumbnails,
+        ) {
             items.push(item);
         }
     }
@@ -428,6 +503,118 @@ fn extract_icon_as_png_data_url(path: &str, show_shortcut_arrow: bool) -> Option
 
         Some(format!("data:image/png;base64,{}", BASE64.encode(png_bytes)))
     }
+}
+
+#[cfg(windows)]
+pub fn extract_file_thumbnail_data_url(path: &str, max_dim: i32) -> Option<String> {
+    use std::mem::size_of;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+        SIIGBF_THUMBNAILONLY,
+    };
+
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let dim = max_dim.clamp(48, 512);
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_inited = hr.is_ok();
+        let result = (|| -> Option<String> {
+            let factory: IShellItemImageFactory =
+                SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+            let hbm = factory
+                .GetImage(
+                    SIZE { cx: dim, cy: dim },
+                    SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
+                )
+                .ok()?;
+            if hbm.is_invalid() {
+                return None;
+            }
+
+            let mut bmp = BITMAP::default();
+            if GetObjectW(
+                hbm,
+                size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut _ as *mut _),
+            ) == 0
+            {
+                let _ = DeleteObject(hbm);
+                return None;
+            }
+
+            let width = bmp.bmWidth;
+            let height = bmp.bmHeight.abs();
+            if width <= 0 || height <= 0 || width > 2048 || height > 2048 {
+                let _ = DeleteObject(hbm);
+                return None;
+            }
+
+            let hdc = CreateCompatibleDC(None);
+            let mut bi = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: (width * height * 4) as u32,
+                ..Default::default()
+            };
+
+            let pixel_count = (width * height) as usize;
+            let mut pixels = vec![0u8; pixel_count * 4];
+            let lines = GetDIBits(
+                hdc,
+                hbm,
+                0,
+                height as u32,
+                Some(pixels.as_mut_ptr() as *mut _),
+                &mut bi as *mut _ as *mut _,
+                DIB_RGB_COLORS,
+            );
+            let _ = DeleteDC(hdc);
+            let _ = DeleteObject(hbm);
+
+            if lines == 0 {
+                return None;
+            }
+
+            let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                if !has_alpha {
+                    px[3] = 255;
+                }
+            }
+
+            let mut png_bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut png_bytes, width as u32, height as u32);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().ok()?;
+                writer.write_image_data(&pixels).ok()?;
+            }
+            Some(format!("data:image/png;base64,{}", BASE64.encode(png_bytes)))
+        })();
+
+        if com_inited {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn extract_file_thumbnail_data_url(_path: &str, _max_dim: i32) -> Option<String> {
+    None
 }
 
 #[cfg(not(windows))]

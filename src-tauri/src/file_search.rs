@@ -1,4 +1,5 @@
-use crate::rules::SearchIndexRoot;
+use crate::pinyin::{evaluate_math_expr, is_subsequence, to_pinyin_initials};
+use crate::rules::{Fence, SearchIndexRoot};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -13,6 +14,8 @@ pub struct IndexedEntry {
     pub name: String,
     #[serde(skip)]
     pub name_lower: String,
+    #[serde(skip)]
+    pub pinyin_initials: String,
     pub path: String,
     #[serde(skip)]
     pub path_lower: String,
@@ -26,6 +29,7 @@ impl IndexedEntry {
     fn hydrate_lower(&mut self) {
         self.name_lower = self.name.to_lowercase();
         self.path_lower = self.path.to_lowercase();
+        self.pinyin_initials = to_pinyin_initials(&self.name);
     }
 }
 
@@ -55,6 +59,10 @@ pub struct SearchResultItem {
     pub is_dir: bool,
     pub size: u64,
     pub modified_ms: u64,
+    pub kind: String,
+    pub subtitle: Option<String>,
+    pub fence_id: Option<String>,
+    pub tab_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +83,7 @@ struct PersistedIndex {
 #[derive(Clone, Default)]
 pub struct SearchEngineState {
     entries_by_root: Arc<RwLock<HashMap<String, Vec<IndexedEntry>>>>,
+    app_entries: Arc<RwLock<Vec<IndexedEntry>>>,
     stats: Arc<RwLock<HashMap<String, RootIndexStats>>>,
     indexing_roots: Arc<Mutex<HashSet<String>>>,
 }
@@ -274,10 +283,12 @@ mod win_scan {
                     };
                     let modified_ms = filetime_to_unix_ms(find_data.ftLastWriteTime);
 
+                    let pinyin_initials = to_pinyin_initials(&name);
                     collector.push(IndexedEntry {
                         root_id: collector.root_id.to_string(),
                         name,
                         name_lower,
+                        pinyin_initials,
                         path: full_path.clone(),
                         path_lower,
                         is_dir,
@@ -355,10 +366,12 @@ fn scan_portable(dir: &Path, collector: &mut StreamCollector<'_>, depth: usize) 
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
+        let pinyin_initials = to_pinyin_initials(&file_name);
         collector.push(IndexedEntry {
             root_id: collector.root_id.to_string(),
             name: file_name,
             name_lower,
+            pinyin_initials,
             path: path_str,
             path_lower,
             is_dir,
@@ -373,8 +386,147 @@ fn scan_portable(dir: &Path, collector: &mut StreamCollector<'_>, depth: usize) 
     }
 }
 
+fn scan_installed_apps() -> Vec<IndexedEntry> {
+    let mut apps = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    #[cfg(windows)]
+    {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            roots.push(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+        }
+        if let Ok(progdata) = std::env::var("ProgramData") {
+            roots.push(PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+        } else {
+            roots.push(PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"));
+        }
+
+        fn walk_start_menu(
+            dir: &Path,
+            depth: usize,
+            apps: &mut Vec<IndexedEntry>,
+            seen: &mut HashSet<String>,
+        ) {
+            if depth > 6 {
+                return;
+            }
+            let Ok(rd) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk_start_menu(&path, depth + 1, apps, seen);
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if ext != "lnk" && ext != "appref-ms" {
+                    continue;
+                }
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let lower = stem.to_lowercase();
+                if stem.is_empty()
+                    || lower.contains("uninstall")
+                    || lower.contains("卸载")
+                    || lower.contains("readme")
+                    || lower.contains("help")
+                    || lower.contains("manual")
+                    || lower.contains("license")
+                {
+                    continue;
+                }
+                if !seen.insert(lower.clone()) {
+                    continue;
+                }
+                let path_str = path.to_string_lossy().to_string();
+                let modified_ms = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                apps.push(IndexedEntry {
+                    root_id: "__apps__".to_string(),
+                    pinyin_initials: to_pinyin_initials(&stem),
+                    name: stem,
+                    name_lower: lower,
+                    path_lower: path_str.to_lowercase(),
+                    path: path_str,
+                    is_dir: false,
+                    ext,
+                    size: 0,
+                    modified_ms,
+                });
+            }
+        }
+
+        for root in roots {
+            if root.exists() {
+                walk_start_menu(&root, 0, &mut apps, &mut seen_names);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_dir = PathBuf::from("/Applications");
+        if let Ok(rd) = fs::read_dir(app_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .map(|e| e.to_string_lossy().eq_ignore_ascii_case("app"))
+                    .unwrap_or(false)
+                {
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let lower = stem.to_lowercase();
+                    if !stem.is_empty() && seen_names.insert(lower.clone()) {
+                        let path_str = path.to_string_lossy().to_string();
+                        apps.push(IndexedEntry {
+                            root_id: "__apps__".to_string(),
+                            pinyin_initials: to_pinyin_initials(&stem),
+                            name: stem,
+                            name_lower: lower,
+                            path_lower: path_str.to_lowercase(),
+                            path: path_str,
+                            is_dir: false,
+                            ext: "app".to_string(),
+                            size: 0,
+                            modified_ms: 0,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    apps
+}
+
 impl SearchEngineState {
+    pub fn refresh_apps_async(&self) {
+        let state = self.clone();
+        std::thread::spawn(move || {
+            let apps = scan_installed_apps();
+            if let Ok(mut guard) = state.app_entries.write() {
+                *guard = apps;
+            }
+        });
+    }
+
     pub fn load_cache_and_sync(&self, app: AppHandle, roots: Vec<SearchIndexRoot>) {
+        self.refresh_apps_async();
         let state = self.clone();
         std::thread::spawn(move || {
             let cache_file = index_cache_path(&app);
@@ -550,6 +702,7 @@ impl SearchEngineState {
     }
 
     pub fn rebuild_all_async(&self, app: AppHandle, roots: Vec<SearchIndexRoot>) {
+        self.refresh_apps_async();
         for root in roots {
             if root.enabled {
                 self.rebuild_root_async(app.clone(), root);
@@ -615,8 +768,9 @@ impl SearchEngineState {
         &self,
         query: &str,
         enabled_root_ids: &HashSet<String>,
-        filter_kind: &str, // "all" | "file" | "folder"
+        filter_kind: &str, // "all" | "file" | "folder" | "app"
         limit: usize,
+        fences: &[Fence],
     ) -> SearchResponse {
         let start = Instant::now();
         let guard = match self.entries_by_root.read() {
@@ -638,9 +792,15 @@ impl SearchEngineState {
             }
         }
 
-        let parsed = parse_query(query, filter_kind);
-        // Empty query (no keywords and no ext: filter) returns empty list immediately
-        if parsed.terms.is_empty() && parsed.ext_filters.is_empty() {
+        let trimmed = query.trim();
+        let parsed = parse_query(trimmed, filter_kind);
+        let calc_result = if filter_kind == "all" && parsed.ext_filters.is_empty() {
+            evaluate_math_expr(trimmed)
+        } else {
+            None
+        };
+
+        if parsed.terms.is_empty() && parsed.ext_filters.is_empty() && calc_result.is_none() {
             return SearchResponse {
                 items: vec![],
                 total_matches: 0,
@@ -649,52 +809,146 @@ impl SearchEngineState {
             };
         }
 
-        let mut scored: Vec<(i32, &IndexedEntry)> = Vec::new();
-        let mut total_matches = 0usize;
+        let mut pinned_top: Vec<SearchResultItem> = Vec::new();
+        if let Some(val) = calc_result {
+            pinned_top.push(SearchResultItem {
+                name: format!("= {}", val),
+                path: val.clone(),
+                parent_dir: format!("计算表达式：{}", trimmed),
+                ext: String::new(),
+                is_dir: false,
+                size: 0,
+                modified_ms: 0,
+                kind: "calc".to_string(),
+                subtitle: Some("按 Enter 复制计算结果".to_string()),
+                fence_id: None,
+                tab_id: None,
+            });
+        }
 
-        for (rid, list) in guard.iter() {
-            if !enabled_root_ids.contains(rid) {
-                continue;
-            }
-            for item in list {
-                if let Some(score) = score_entry(item, &parsed) {
-                    total_matches += 1;
-                    scored.push((score, item));
+        // Match DeskBox fences / tabs when searching in "all" mode without ext filter
+        if filter_kind == "all"
+            && !parsed.only_dirs
+            && !parsed.only_files
+            && !parsed.only_apps
+            && parsed.ext_filters.is_empty()
+            && !parsed.terms.is_empty()
+        {
+            for fence in fences {
+                for tab in &fence.tabs {
+                    let title_lower = tab.title.to_lowercase();
+                    let initials = to_pinyin_initials(&tab.title);
+                    let matched = parsed.terms.iter().all(|term| {
+                        title_lower.contains(term)
+                            || (term.len() >= 2
+                                && term.chars().all(|c| c.is_ascii_alphanumeric())
+                                && (initials.contains(term) || is_subsequence(term, &initials)))
+                    });
+                    if matched {
+                        pinned_top.push(SearchResultItem {
+                            name: tab.title.clone(),
+                            path: format!("deskbox://fence/{}/{}", fence.id, tab.id),
+                            parent_dir: if tab.mapped_path.is_some() {
+                                "DeskBox 映射文件夹分区".to_string()
+                            } else {
+                                "DeskBox 桌面分区".to_string()
+                            },
+                            ext: String::new(),
+                            is_dir: false,
+                            size: 0,
+                            modified_ms: 0,
+                            kind: "fence".to_string(),
+                            subtitle: Some(if fence.hidden {
+                                "隐藏分区 · 回车显示并定位".to_string()
+                            } else {
+                                "桌面分区 · 回车定位闪烁".to_string()
+                            }),
+                            fence_id: Some(fence.id.clone()),
+                            tab_id: Some(tab.id.clone()),
+                        });
+                    }
                 }
             }
         }
 
-        let cmp = |a: &(i32, &IndexedEntry), b: &(i32, &IndexedEntry)| {
+        let mut scored: Vec<(i32, &IndexedEntry, bool)> = Vec::new();
+        let mut total_matches = pinned_top.len();
+
+        let app_guard = self.app_entries.read().ok();
+        if (filter_kind == "all" || filter_kind == "app" || parsed.only_apps)
+            && !parsed.only_dirs
+            && !parsed.only_files
+            && parsed.ext_filters.is_empty()
+        {
+            if let Some(ref apps) = app_guard {
+                for app in apps.iter() {
+                    if let Some(score) = score_entry(app, &parsed) {
+                        total_matches += 1;
+                        // Boost installed apps slightly so typing "wx" / "vscode" ranks near the top
+                        scored.push((score + 180, app, true));
+                    }
+                }
+            }
+        }
+
+        if !parsed.only_apps && filter_kind != "app" {
+            for (rid, list) in guard.iter() {
+                if !enabled_root_ids.contains(rid) {
+                    continue;
+                }
+                for item in list {
+                    if let Some(score) = score_entry(item, &parsed) {
+                        total_matches += 1;
+                        scored.push((score, item, false));
+                    }
+                }
+            }
+        }
+
+        let cmp = |a: &(i32, &IndexedEntry, bool), b: &(i32, &IndexedEntry, bool)| {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
                 .then_with(|| b.1.modified_ms.cmp(&a.1.modified_ms))
         };
 
-        if scored.len() > limit && limit > 0 {
-            scored.select_nth_unstable_by(limit, cmp);
-            scored.truncate(limit);
+        let remaining_limit = limit.saturating_sub(pinned_top.len());
+        if scored.len() > remaining_limit && remaining_limit > 0 {
+            scored.select_nth_unstable_by(remaining_limit, cmp);
+            scored.truncate(remaining_limit);
         }
         scored.sort_unstable_by(cmp);
 
-        let items = scored
-            .into_iter()
-            .take(limit)
-            .map(|(_, e)| {
-                let parent_dir = Path::new(&e.path)
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                SearchResultItem {
-                    name: e.name.clone(),
-                    path: e.path.clone(),
-                    parent_dir,
-                    ext: e.ext.clone(),
-                    is_dir: e.is_dir,
-                    size: e.size,
-                    modified_ms: e.modified_ms,
-                }
-            })
-            .collect();
+        let mut items = pinned_top;
+        items.extend(scored.into_iter().take(remaining_limit).map(|(_, e, is_app)| {
+            let parent_dir = Path::new(&e.path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let kind = if is_app {
+                "app".to_string()
+            } else if e.is_dir {
+                "folder".to_string()
+            } else {
+                "file".to_string()
+            };
+            SearchResultItem {
+                name: e.name.clone(),
+                path: e.path.clone(),
+                parent_dir: if is_app {
+                    "已安装应用".to_string()
+                } else {
+                    parent_dir
+                },
+                ext: e.ext.clone(),
+                is_dir: e.is_dir,
+                size: e.size,
+                modified_ms: e.modified_ms,
+                kind,
+                subtitle: None,
+                fence_id: None,
+                tab_id: None,
+            }
+        }));
 
         SearchResponse {
             items,
@@ -710,6 +964,7 @@ struct ParsedQuery {
     ext_filters: Vec<String>,
     only_dirs: bool,
     only_files: bool,
+    only_apps: bool,
     full_query_lower: String,
 }
 
@@ -718,6 +973,7 @@ fn parse_query(raw: &str, filter_kind: &str) -> ParsedQuery {
     let mut ext_filters = Vec::new();
     let mut only_dirs = filter_kind == "folder";
     let mut only_files = filter_kind == "file";
+    let mut only_apps = filter_kind == "app";
 
     for token in raw.split_whitespace() {
         let lower = token.to_lowercase();
@@ -732,6 +988,8 @@ fn parse_query(raw: &str, filter_kind: &str) -> ParsedQuery {
             only_dirs = true;
         } else if lower == "file:" {
             only_files = true;
+        } else if lower == "app:" {
+            only_apps = true;
         } else if !lower.is_empty() {
             terms.push(lower);
         }
@@ -743,6 +1001,7 @@ fn parse_query(raw: &str, filter_kind: &str) -> ParsedQuery {
         ext_filters,
         only_dirs,
         only_files,
+        only_apps,
         full_query_lower,
     }
 }
@@ -780,6 +1039,21 @@ fn score_entry(entry: &IndexedEntry, q: &ParsedQuery) -> Option<i32> {
             score += 240;
         } else if let Some(pos) = entry.name_lower.find(term) {
             score += 150 - (pos.min(50) as i32);
+        } else if term.len() >= 2
+            && term.chars().all(|c| c.is_ascii_alphanumeric())
+            && !entry.pinyin_initials.is_empty()
+        {
+            if entry.pinyin_initials == *term {
+                score += 280;
+            } else if entry.pinyin_initials.starts_with(term) {
+                score += 200;
+            } else if entry.pinyin_initials.contains(term) {
+                score += 135;
+            } else if is_subsequence(term, &entry.pinyin_initials) {
+                score += 95;
+            } else {
+                return None;
+            }
         } else {
             // Strict filename match (like Everything default): do not pollute results with unrelated filenames
             return None;
@@ -815,6 +1089,7 @@ mod tests {
             root_id: "r1".to_string(),
             name: name.to_string(),
             name_lower: name.to_lowercase(),
+            pinyin_initials: to_pinyin_initials(name),
             path: path.to_string(),
             path_lower: path.to_lowercase(),
             is_dir,
@@ -822,6 +1097,15 @@ mod tests {
             size: 1024,
             modified_ms: 1000,
         }
+    }
+
+    #[test]
+    fn pinyin_initial_matching_works() {
+        let doc = make_entry("项目合同文档.docx", "D:\\Work\\项目合同文档.docx", false);
+        let q = parse_query("xmht", "all");
+        assert!(score_entry(&doc, &q).is_some());
+        let q_miss = parse_query("zzxx", "all");
+        assert!(score_entry(&doc, &q_miss).is_none());
     }
 
     #[test]

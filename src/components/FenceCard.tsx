@@ -25,6 +25,7 @@ import {
   Lock,
   MoreHorizontal,
   Palette,
+  Play,
   Plus,
   Search,
   Unlock,
@@ -126,6 +127,7 @@ interface FenceCardProps {
   ) => void;
   onOpenFenceModal?: (fenceId: string) => void;
   onPopoverOpenChange?: (fenceId: string, open: boolean) => void;
+  highlighted?: boolean;
 }
 
 export const FenceCard: React.FC<FenceCardProps> = ({
@@ -165,6 +167,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   onOpenBodyMenu,
   onOpenFenceModal,
   onPopoverOpenChange,
+  highlighted = false,
 }) => {
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
@@ -1041,7 +1044,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
         isExternalDragOver || hoverTargetFenceId === fence.id
           ? "fence-drag-over"
           : ""
-      }`}
+      } ${highlighted ? "fence-highlight-pulse" : ""}`}
       data-fence-id={fence.id}
       data-drop-fence-id={activeTab ? fence.id : undefined}
       data-drop-active-tab-id={
@@ -1478,7 +1481,11 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                           : item.path
                       }
                     >
-                      <div className="item-icon">
+                      <div
+                        className={`item-icon ${
+                          item.is_thumbnail ? "is-thumbnail" : ""
+                        }`}
+                      >
                         {item.icon_base64 ? (
                           <img
                             src={item.icon_base64}
@@ -1496,6 +1503,22 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                             color="#94a3b8"
                           />
                         )}
+                        {item.is_thumbnail &&
+                          [
+                            "mp4",
+                            "mkv",
+                            "avi",
+                            "mov",
+                            "wmv",
+                            "webm",
+                            "m4v",
+                            "flv",
+                            "ts",
+                          ].includes(item.ext.toLowerCase()) && (
+                            <span className="thumb-video-badge">
+                              <Play size={9} fill="currentColor" />
+                            </span>
+                          )}
                       </div>
                       {isRenaming ? (
                         <textarea
@@ -1624,7 +1647,11 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                           : item.path
                       }
                     >
-                      <div className="list-item-icon">
+                      <div
+                        className={`list-item-icon ${
+                          item.is_thumbnail ? "is-thumbnail" : ""
+                        }`}
+                      >
                         {item.icon_base64 ? (
                           <img
                             src={item.icon_base64}

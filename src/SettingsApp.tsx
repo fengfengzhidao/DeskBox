@@ -6,15 +6,18 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Camera,
   Check,
   Download,
   ExternalLink,
+  Eye,
   EyeOff,
   FolderOpen,
   FolderPlus,
   Globe,
   Grid2x2,
   HardDrive,
+  Image as ImageIcon,
   Keyboard,
   Layers,
   LayoutGrid,
@@ -22,9 +25,11 @@ import {
   Moon,
   MousePointerClick,
   Palette,
+  Play,
   Plus,
   Power,
   RefreshCw,
+  Save,
   Search,
   Settings,
   ShieldAlert,
@@ -38,8 +43,10 @@ import {
 import appIcon from "./assets/app-icon.png";
 import {
   AppConfig,
+  DisplayLayoutProfile,
   Fence,
   FenceTab,
+  LayoutSnapshot,
   MonitorBounds,
   OrganizeRule,
   OverlayBounds,
@@ -50,6 +57,13 @@ import {
   UpdateProgress,
 } from "./types";
 import {
+  applyDisplayLayoutProfile,
+  applySnapshotToConfig,
+  computeDisplayTopology,
+  createSnapshotFromConfig,
+  upsertDisplayLayoutProfile,
+} from "./utils/layout";
+import {
   getMatchTypeLabel,
   RULE_PRESETS,
   RulePreset,
@@ -58,7 +72,7 @@ import { computeNewFencePosition } from "./utils/snap";
 import { useResolvedTheme } from "./utils/systemTheme";
 import { FENCE_THEMES, getSelectedThemeId } from "./utils/themes";
 
-type NavKey = "fences" | "rules" | "search" | "settings" | "proxy";
+type NavKey = "fences" | "rules" | "scenes" | "search" | "settings" | "proxy";
 
 function formatKeyFromEvent(e: KeyboardEvent): string | null {
   const key = e.key;
@@ -171,6 +185,10 @@ export const SettingsApp: React.FC = () => {
   const [quickIndexPresets, setQuickIndexPresets] = useState<
     [string, string][]
   >([]);
+  const [sceneName, setSceneName] = useState("");
+  const [sceneDesc, setSceneDesc] = useState("");
+  const [currentOverlayBounds, setCurrentOverlayBounds] =
+    useState<OverlayBounds | null>(null);
   const [settingsToast, setSettingsToast] = useState<{
     ok: boolean;
     message: string;
@@ -263,10 +281,26 @@ export const SettingsApp: React.FC = () => {
 
     const unlistenNavigate = listen<string>("settings-navigate", (event) => {
       const target = event.payload as NavKey;
-      if (["fences", "rules", "search", "settings", "proxy"].includes(target)) {
+      if (
+        ["fences", "rules", "scenes", "search", "settings", "proxy"].includes(
+          target
+        )
+      ) {
         setActiveNav(target);
       }
     });
+
+    invoke<OverlayBounds>("get_overlay_bounds")
+      .then((b) => setCurrentOverlayBounds(b))
+      .catch(() => {});
+    const unlistenBounds = listen<OverlayBounds>(
+      "overlay-bounds-changed",
+      (event) => {
+        if (event.payload) {
+          setCurrentOverlayBounds(event.payload);
+        }
+      }
+    );
 
     const unlistenProgress = listen<UpdateProgress>(
       "update-download-progress",
@@ -293,6 +327,7 @@ export const SettingsApp: React.FC = () => {
       unlistenPromise.then((u) => u());
       unlistenSearchIndex.then((u) => u());
       unlistenNavigate.then((u) => u());
+      unlistenBounds.then((u) => u());
       unlistenProgress.then((u) => u());
       unlistenOrganize.then((u) => u());
     };
@@ -779,7 +814,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.7.0</div>
+            <div className="brand-sub">控制中心 v1.8.0</div>
           </div>
         </div>
 
@@ -805,6 +840,21 @@ export const SettingsApp: React.FC = () => {
               <span
                 className="nav-proxy-dot"
                 title={`已启用 ${config.rules.filter((r) => r.enabled).length} 条规则`}
+              />
+            )}
+          </button>
+          <button
+            className={`nav-item ${activeNav === "scenes" ? "active" : ""}`}
+            onClick={() => setActiveNav("scenes")}
+          >
+            <span className="nav-icon nav-icon-indigo">
+              <Camera size={16} />
+            </span>
+            <span className="nav-label">布局与场景</span>
+            {(config.layout_snapshots?.length ?? 0) > 0 && (
+              <span
+                className="nav-proxy-dot"
+                title={`已保存 ${config.layout_snapshots?.length} 个场景快照`}
               />
             )}
           </button>
@@ -1226,6 +1276,440 @@ export const SettingsApp: React.FC = () => {
           </section>
         )}
 
+        {activeNav === "scenes" && (
+          <section className="settings-section">
+            <div className="section-header">
+              <h2>布局快照与场景模式</h2>
+              <p>
+                一键保存与切换不同工作场景（如办公模式、纯净演示模式），并自动记忆不同显示器组合下的分区布局。
+              </p>
+            </div>
+
+            <div className="setting-group-label">新建场景快照</div>
+            <div className="setting-group-card rule-editor-card">
+              <div className="scene-create-grid">
+                <div className="rule-field">
+                  <label>场景名称</label>
+                  <input
+                    type="text"
+                    placeholder="例如：办公模式、演示模式"
+                    value={sceneName}
+                    onChange={(e) => setSceneName(e.target.value)}
+                  />
+                </div>
+                <div className="rule-field">
+                  <label>备注说明（可选）</label>
+                  <input
+                    type="text"
+                    placeholder="记录适用场景，如：外接双屏写代码"
+                    value={sceneDesc}
+                    onChange={(e) => setSceneDesc(e.target.value)}
+                  />
+                </div>
+                <div className="scene-create-action">
+                  <button
+                    className="primary-btn"
+                    onClick={async () => {
+                      const latest = await invoke<AppConfig>("load_app_config").catch(
+                        () => config
+                      );
+                      const name =
+                        sceneName.trim() ||
+                        `场景 ${(latest.layout_snapshots?.length ?? 0) + 1}`;
+                      const snap = createSnapshotFromConfig(
+                        latest,
+                        name,
+                        sceneDesc
+                      );
+                      persistConfig({
+                        ...latest,
+                        layout_snapshots: [
+                          snap,
+                          ...(latest.layout_snapshots ?? []),
+                        ],
+                        active_snapshot_id: snap.id,
+                      });
+                      setSceneName("");
+                      setSceneDesc("");
+                      showSettingsToast(`已保存场景「${snap.name}」`);
+                    }}
+                  >
+                    <Save size={14} /> 保存当前布局
+                  </button>
+                </div>
+              </div>
+
+              <div className="scene-preset-row">
+                <span className="scene-preset-label">快捷预设：</span>
+                <button
+                  className="secondary-btn"
+                  onClick={() => {
+                    const snap = createSnapshotFromConfig(
+                      config,
+                      "纯净演示模式",
+                      "隐藏全部桌面分区与原生桌面图标，适合投屏/录屏",
+                      { fences_hidden: true, hide_native_icons: true }
+                    );
+                    persistConfig({
+                      ...config,
+                      layout_snapshots: [
+                        snap,
+                        ...(config.layout_snapshots ?? []),
+                      ],
+                    });
+                    showSettingsToast("已创建「纯净演示模式」场景");
+                  }}
+                >
+                  <Sparkles size={13} /> 生成「纯净演示模式」
+                </button>
+                <button
+                  className="secondary-btn"
+                  onClick={() => {
+                    const snap = createSnapshotFromConfig(
+                      config,
+                      "全显工作模式",
+                      "显示所有桌面分区，恢复常规办公视图",
+                      { fences_hidden: false, hide_native_icons: false }
+                    );
+                    snap.fence_states = snap.fence_states.map((s) => ({
+                      ...s,
+                      hidden: false,
+                      collapsed: false,
+                    }));
+                    persistConfig({
+                      ...config,
+                      layout_snapshots: [
+                        snap,
+                        ...(config.layout_snapshots ?? []),
+                      ],
+                    });
+                    showSettingsToast("已创建「全显工作模式」场景");
+                  }}
+                >
+                  <LayoutGrid size={13} /> 生成「全显工作模式」
+                </button>
+              </div>
+
+              {config.fences.length > 0 && (
+                <div className="scene-visibility-section">
+                  <div className="scene-visibility-header">
+                    <span>单分区显隐控制</span>
+                    <span className="scene-visibility-hint">
+                      点击切换某个分区在桌面显示或隐藏，调整后再保存为场景
+                    </span>
+                  </div>
+                  <div className="scene-fence-chips">
+                    {config.fences.map((f) => {
+                      const title = f.tabs[0]?.title || "未命名分区";
+                      const isHidden = Boolean(f.hidden);
+                      return (
+                        <button
+                          key={f.id}
+                          className={`scene-fence-chip ${
+                            isHidden ? "hidden-fence" : ""
+                          }`}
+                          title={
+                            isHidden
+                              ? "点击在桌面显示此分区"
+                              : "点击在桌面隐藏此分区"
+                          }
+                          onClick={() => {
+                            const nextFences = config.fences.map((item) =>
+                              item.id === f.id
+                                ? { ...item, hidden: !item.hidden }
+                                : item
+                            );
+                            persistConfig({ ...config, fences: nextFences });
+                          }}
+                        >
+                          {isHidden ? <EyeOff size={13} /> : <Eye size={13} />}
+                          <span>{title}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="setting-group-label">
+              已保存的场景 ({config.layout_snapshots?.length ?? 0})
+            </div>
+            {(config.layout_snapshots ?? []).length === 0 ? (
+              <div className="empty-state" style={{ padding: "36px 24px" }}>
+                <Camera size={32} opacity={0.38} />
+                <h3>尚未保存场景快照</h3>
+                <p>
+                  可在上方保存当前桌面布局，或点击快捷预设生成「纯净演示模式」，随时一键切换。
+                </p>
+              </div>
+            ) : (
+              <div className="setting-card-list">
+                {(config.layout_snapshots ?? []).map((snap: LayoutSnapshot) => {
+                  const isActive = config.active_snapshot_id === snap.id;
+                  const hiddenCount = snap.fence_states.filter(
+                    (s) => s.hidden
+                  ).length;
+                  return (
+                    <div
+                      key={snap.id}
+                      className={`setting-card ${
+                        isActive ? "scene-card-active" : ""
+                      }`}
+                    >
+                      <div className="setting-card-left">
+                        <span className="setting-card-icon">
+                          <Camera size={18} />
+                        </span>
+                        <div className="setting-info">
+                          <div className="setting-title">
+                            {snap.name}
+                            {isActive && (
+                              <span className="scene-active-badge">当前</span>
+                            )}
+                          </div>
+                          <div className="setting-desc">
+                            {snap.description ? `${snap.description} · ` : ""}
+                            {snap.fences_hidden
+                              ? "隐藏全部分区"
+                              : `记录 ${snap.fence_states.length} 个分区${
+                                  hiddenCount > 0
+                                    ? `（隐藏 ${hiddenCount} 个）`
+                                    : ""
+                                }`}
+                            {snap.hide_fence_controls ? " · 纯净模式" : ""}
+                            {" · "}更新于 {formatIndexTime(snap.updated_ms)}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="scene-card-actions">
+                        <button
+                          className="primary-btn"
+                          onClick={async () => {
+                            const latest = await invoke<AppConfig>(
+                              "load_app_config"
+                            ).catch(() => config);
+                            const freshSnap =
+                              (latest.layout_snapshots ?? []).find(
+                                (s) => s.id === snap.id
+                              ) ?? snap;
+                            const next = applySnapshotToConfig(
+                              latest,
+                              freshSnap,
+                              currentOverlayBounds ?? undefined
+                            );
+                            invoke("toggle_native_icons", {
+                              visible: !next.hide_native_icons,
+                            }).catch(console.error);
+                            persistConfig(next);
+                            showSettingsToast(`已切换至场景「${freshSnap.name}」`);
+                          }}
+                        >
+                          <Play size={13} /> 切换
+                        </button>
+                        <button
+                          className="secondary-btn"
+                          title="用当前桌面布局覆盖此快照"
+                          onClick={async () => {
+                            const latest = await invoke<AppConfig>(
+                              "load_app_config"
+                            ).catch(() => config);
+                            const refreshed = createSnapshotFromConfig(
+                              latest,
+                              snap.name,
+                              snap.description
+                            );
+                            refreshed.id = snap.id;
+                            refreshed.created_ms = snap.created_ms;
+                            const nextList = (
+                              latest.layout_snapshots ?? []
+                            ).map((s) => (s.id === snap.id ? refreshed : s));
+                            persistConfig({
+                              ...latest,
+                              layout_snapshots: nextList,
+                              active_snapshot_id: snap.id,
+                            });
+                            showSettingsToast(`已更新场景「${snap.name}」`);
+                          }}
+                        >
+                          <RefreshCw size={13} /> 覆写
+                        </button>
+                        <button
+                          className="icon-btn danger"
+                          title="删除场景"
+                          onClick={() => {
+                            const nextList = (
+                              config.layout_snapshots ?? []
+                            ).filter((s) => s.id !== snap.id);
+                            persistConfig({
+                              ...config,
+                              layout_snapshots: nextList,
+                              active_snapshot_id:
+                                config.active_snapshot_id === snap.id
+                                  ? null
+                                  : config.active_snapshot_id,
+                            });
+                          }}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="setting-group-label" style={{ marginTop: 22 }}>
+              多显示器布局自动记忆
+            </div>
+            <div className="setting-card-list">
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <Monitor size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">
+                      按显示器配置自动切换桌面布局
+                    </div>
+                    <div className="setting-desc">
+                      外接或拔掉副屏、变更分辨率时，自动按屏幕拓扑恢复对应的分区位置与大小
+                      {currentOverlayBounds && (
+                        <>
+                          {" · 当前："}
+                          <strong>
+                            {computeDisplayTopology(currentOverlayBounds).label}
+                          </strong>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.auto_switch_display_layout ?? true}
+                  onChange={(checked) =>
+                    persistConfig({
+                      ...config,
+                      auto_switch_display_layout: checked,
+                    })
+                  }
+                />
+              </div>
+
+              {currentOverlayBounds && (
+                <div className="setting-card">
+                  <div className="setting-card-left">
+                    <span className="setting-card-icon">
+                      <Save size={18} />
+                    </span>
+                    <div className="setting-info">
+                      <div className="setting-title">手动记录当前屏幕布局</div>
+                      <div className="setting-desc">
+                        将当前所有分区的坐标与尺寸保存到「
+                        {computeDisplayTopology(currentOverlayBounds).label}」档案
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    className="secondary-btn"
+                    onClick={() => {
+                      const topo = computeDisplayTopology(currentOverlayBounds);
+                      const nextProfiles = upsertDisplayLayoutProfile(
+                        config.display_layouts,
+                        topo.fingerprint,
+                        topo.label,
+                        config.fences
+                      );
+                      persistConfig({
+                        ...config,
+                        display_layouts: nextProfiles,
+                      });
+                      showSettingsToast(`已记录「${topo.label}」布局`);
+                    }}
+                  >
+                    <Save size={14} /> 立即记录
+                  </button>
+                </div>
+              )}
+
+              {(config.display_layouts ?? []).map(
+                (profile: DisplayLayoutProfile) => {
+                  const isCurrent =
+                    currentOverlayBounds &&
+                    computeDisplayTopology(currentOverlayBounds).fingerprint ===
+                      profile.fingerprint;
+                  return (
+                    <div
+                      key={profile.fingerprint}
+                      className={`setting-card ${
+                        isCurrent ? "scene-card-active" : ""
+                      }`}
+                    >
+                      <div className="setting-card-left">
+                        <span className="setting-card-icon">
+                          <Monitor size={18} />
+                        </span>
+                        <div className="setting-info">
+                          <div className="setting-title">
+                            {profile.label}
+                            {isCurrent && (
+                              <span className="scene-active-badge">
+                                当前屏幕
+                              </span>
+                            )}
+                          </div>
+                          <div className="setting-desc">
+                            已记忆 {profile.layouts.length} 个分区位置 · 更新于{" "}
+                            {formatIndexTime(profile.updated_ms)}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="scene-card-actions">
+                        {currentOverlayBounds && (
+                          <button
+                            className="secondary-btn"
+                            onClick={() => {
+                              const restored = applyDisplayLayoutProfile(
+                                config.fences,
+                                profile,
+                                currentOverlayBounds
+                              );
+                              persistConfig({ ...config, fences: restored });
+                              showSettingsToast(
+                                `已恢复「${profile.label}」布局`
+                              );
+                            }}
+                          >
+                            恢复
+                          </button>
+                        )}
+                        <button
+                          className="icon-btn danger"
+                          title="删除此屏幕布局记忆"
+                          onClick={() => {
+                            const nextProfiles = (
+                              config.display_layouts ?? []
+                            ).filter(
+                              (p) => p.fingerprint !== profile.fingerprint
+                            );
+                            persistConfig({
+                              ...config,
+                              display_layouts: nextProfiles,
+                            });
+                          }}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+              )}
+            </div>
+          </section>
+        )}
+
         {activeNav === "search" && (
           <section className="settings-section">
             <div className="section-header">
@@ -1507,6 +1991,28 @@ export const SettingsApp: React.FC = () => {
                   checked={config.show_shortcut_arrow ?? true}
                   onChange={(checked) =>
                     persistConfig({ ...config, show_shortcut_arrow: checked })
+                  }
+                />
+              </div>
+
+              <div className="setting-card">
+                <div className="setting-card-left">
+                  <span className="setting-card-icon">
+                    <ImageIcon size={18} />
+                  </span>
+                  <div className="setting-info">
+                    <div className="setting-title">
+                      图片与视频显示真实缩略图
+                    </div>
+                    <div className="setting-desc">
+                      开启后，分区内的图片（PNG/JPG/WEBP 等）与视频文件将直接渲染真实内容预览缩略图
+                    </div>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.show_media_thumbnails ?? true}
+                  onChange={(checked) =>
+                    persistConfig({ ...config, show_media_thumbnails: checked })
                   }
                 />
               </div>

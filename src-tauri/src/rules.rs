@@ -42,6 +42,78 @@ pub struct Fence {
     pub sort_dirs_first: Option<bool>,
     #[serde(default)]
     pub auto_sort: bool,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FenceLayoutEntry {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayLayoutProfile {
+    pub fingerprint: String,
+    pub label: String,
+    #[serde(default)]
+    pub updated_ms: u64,
+    #[serde(default)]
+    pub layouts: Vec<FenceLayoutEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SceneFenceState {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub locked: Option<bool>,
+    #[serde(default)]
+    pub view_mode: Option<String>,
+    #[serde(default)]
+    pub icon_size: Option<u32>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub active_tab_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayoutSnapshot {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub created_ms: u64,
+    #[serde(default)]
+    pub updated_ms: u64,
+    #[serde(default)]
+    pub fences_hidden: bool,
+    #[serde(default)]
+    pub hide_native_icons: bool,
+    #[serde(default = "default_opacity")]
+    pub fence_opacity: f64,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default)]
+    pub hide_fence_controls: Option<bool>,
+    #[serde(default)]
+    pub icon_size: Option<u32>,
+    #[serde(default)]
+    pub fence_states: Vec<SceneFenceState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +218,16 @@ pub struct AppConfig {
     pub search_hotkey: String,
     #[serde(default = "default_search_index_roots")]
     pub search_index_roots: Vec<SearchIndexRoot>,
+    #[serde(default = "default_true")]
+    pub show_media_thumbnails: bool,
+    #[serde(default = "default_true")]
+    pub auto_switch_display_layout: bool,
+    #[serde(default)]
+    pub display_layouts: Vec<DisplayLayoutProfile>,
+    #[serde(default)]
+    pub layout_snapshots: Vec<LayoutSnapshot>,
+    #[serde(default)]
+    pub active_snapshot_id: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -170,6 +252,11 @@ impl Default for AppConfig {
             search_enabled: true,
             search_hotkey: default_search_hotkey(),
             search_index_roots: default_search_index_roots(),
+            show_media_thumbnails: true,
+            auto_switch_display_layout: true,
+            display_layouts: vec![],
+            layout_snapshots: vec![],
+            active_snapshot_id: None,
         }
     }
 }
