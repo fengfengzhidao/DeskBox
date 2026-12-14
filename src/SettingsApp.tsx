@@ -41,6 +41,7 @@ import {
   Wifi,
 } from "lucide-react";
 import appIcon from "./assets/app-icon.png";
+import { MarkdownView } from "./components/MarkdownView";
 import {
   AppConfig,
   DisplayLayoutProfile,
@@ -814,7 +815,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.8.0</div>
+            <div className="brand-sub">控制中心 v1.8.1</div>
           </div>
         </div>
 
@@ -2228,7 +2229,7 @@ export const SettingsApp: React.FC = () => {
                   </span>
                   <div className="setting-info">
                     <div className="setting-title">
-                      当前版本 v{updateInfo?.current_version ?? "1.7.0"}
+                      当前版本 v{updateInfo?.current_version ?? "1.8.1"}
                       {updateInfo?.has_update && (
                         <span className="update-new-badge">
                           新版本 v{updateInfo.latest_version}
@@ -2312,9 +2313,13 @@ export const SettingsApp: React.FC = () => {
                       <ExternalLink size={12} /> 前往 GitHub 查看
                     </button>
                   </div>
-                  <pre className="update-notes-content">
-                    {updateInfo.release_notes || "暂无详细更新说明。"}
-                  </pre>
+                  <MarkdownView
+                    className="update-notes-content"
+                    content={updateInfo.release_notes || "暂无详细更新说明。"}
+                    onOpenLink={(url) =>
+                      invoke("open_item", { path: url }).catch(console.error)
+                    }
+                  />
                 </div>
               )}
             </div>

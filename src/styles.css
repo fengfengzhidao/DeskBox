@@ -1516,18 +1516,138 @@ body.settings-mode #root {
 
 .update-notes-content {
   margin: 0;
-  max-height: 160px;
+  max-height: 240px;
   overflow-y: auto;
-  padding: 10px 12px;
-  border-radius: 5px;
+  padding: 12px 14px;
+  border-radius: 6px;
   background: rgba(0, 0, 0, 0.24);
   border: 1px solid rgba(255, 255, 255, 0.06);
-  color: rgba(255, 255, 255, 0.82);
+  color: rgba(255, 255, 255, 0.84);
   font-family: inherit;
-  font-size: 12px;
-  line-height: 1.55;
-  white-space: pre-wrap;
+  font-size: 12.5px;
+  line-height: 1.65;
   word-break: break-word;
+  user-select: text;
+}
+
+.md-view > :first-child {
+  margin-top: 0;
+}
+
+.md-view > :last-child {
+  margin-bottom: 0;
+}
+
+.md-view .md-h {
+  margin: 12px 0 6px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.95);
+}
+
+.md-view .md-h1 {
+  font-size: 15px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.md-view .md-h2 {
+  font-size: 14px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.md-view .md-h3 {
+  font-size: 13px;
+}
+
+.md-view .md-h4,
+.md-view .md-h5,
+.md-view .md-h6 {
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.md-view .md-p {
+  margin: 6px 0;
+}
+
+.md-view .md-list {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+
+.md-view .md-list li {
+  margin: 3px 0;
+}
+
+.md-view .md-list li.md-li-nested {
+  margin-left: 14px;
+  list-style-type: circle;
+}
+
+.md-view strong {
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.96);
+}
+
+.md-view del {
+  opacity: 0.65;
+}
+
+.md-view .md-inline-code {
+  padding: 1px 5px;
+  margin: 0 1px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  font-family: "Cascadia Code", "Consolas", "SFMono-Regular", monospace;
+  font-size: 11.5px;
+  color: #93d5ff;
+}
+
+.md-view .md-code-block {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  overflow-x: auto;
+  white-space: pre;
+  font-family: "Cascadia Code", "Consolas", "SFMono-Regular", monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.md-view .md-blockquote {
+  margin: 8px 0;
+  padding: 4px 10px;
+  border-left: 3px solid rgba(96, 205, 255, 0.55);
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 0 4px 4px 0;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.md-view .md-blockquote p {
+  margin: 2px 0;
+}
+
+.md-view .md-hr {
+  margin: 10px 0;
+  border: none;
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.md-view .md-link {
+  color: #60cdff;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.md-view .md-link:hover {
+  color: #99dfff;
+  text-decoration: underline;
 }
 
 @keyframes spin {
@@ -2384,7 +2504,56 @@ body.settings-light .link-btn {
 body.settings-light .update-notes-content {
   background: rgba(0, 0, 0, 0.03);
   border-color: rgba(0, 0, 0, 0.06);
-  color: rgba(0, 0, 0, 0.8);
+  color: rgba(0, 0, 0, 0.82);
+}
+
+body.settings-light .md-view .md-h {
+  color: rgba(0, 0, 0, 0.92);
+}
+
+body.settings-light .md-view .md-h1,
+body.settings-light .md-view .md-h2 {
+  border-bottom-color: rgba(0, 0, 0, 0.08);
+}
+
+body.settings-light .md-view .md-h4,
+body.settings-light .md-view .md-h5,
+body.settings-light .md-view .md-h6 {
+  color: rgba(0, 0, 0, 0.84);
+}
+
+body.settings-light .md-view strong {
+  color: rgba(0, 0, 0, 0.94);
+}
+
+body.settings-light .md-view .md-inline-code {
+  background: rgba(0, 0, 0, 0.06);
+  border-color: rgba(0, 0, 0, 0.07);
+  color: #005a9e;
+}
+
+body.settings-light .md-view .md-code-block {
+  background: rgba(0, 0, 0, 0.05);
+  border-color: rgba(0, 0, 0, 0.08);
+  color: rgba(0, 0, 0, 0.86);
+}
+
+body.settings-light .md-view .md-blockquote {
+  border-left-color: rgba(0, 103, 192, 0.5);
+  background: rgba(0, 0, 0, 0.025);
+  color: rgba(0, 0, 0, 0.68);
+}
+
+body.settings-light .md-view .md-hr {
+  border-top-color: rgba(0, 0, 0, 0.09);
+}
+
+body.settings-light .md-view .md-link {
+  color: #0067c0;
+}
+
+body.settings-light .md-view .md-link:hover {
+  color: #004e8c;
 }
 
 body.settings-light .confirm-backdrop {

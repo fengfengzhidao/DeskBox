@@ -2,11 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
+const REPO_OWNER_AND_NAME: &str = "fengfengzhidao/DeskBox";
 const REPO_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/fengfengzhidao/DeskBox/releases/latest";
+const REPO_LATEST_RELEASE_WEB: &str =
+    "https://github.com/fengfengzhidao/DeskBox/releases/latest";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateInfo {
@@ -107,18 +110,180 @@ fn build_http_agent(
     Ok(builder.build())
 }
 
+fn format_rate_limit_hint(resp: &ureq::Response) -> String {
+    if let Some(reset_str) = resp.header("x-ratelimit-reset") {
+        if let Ok(reset_epoch) = reset_str.trim().parse::<u64>() {
+            let now_epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if reset_epoch > now_epoch {
+                let wait_mins = ((reset_epoch - now_epoch) + 59) / 60;
+                return format!(
+                    "GitHub API 请求频率超限（约 {} 分钟后重置），请切换代理节点或稍后再试",
+                    wait_mins.max(1)
+                );
+            }
+        }
+    }
+    "GitHub API 请求频率超限，请切换代理节点或稍后再试".to_string()
+}
+
+fn is_github_rate_limited(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Status(429, _) => true,
+        ureq::Error::Status(403, resp) => {
+            resp.header("x-ratelimit-remaining")
+                .map(|v| v.trim() == "0")
+                .unwrap_or(true)
+        }
+        _ => false,
+    }
+}
+
+fn format_github_error(action: &str, err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) if *code == 403 || *code == 429 => {
+            if is_github_rate_limited(err) {
+                format!("{}：{}", action, format_rate_limit_hint(resp))
+            } else {
+                format!("{}：访问被拒绝（HTTP {}），请检查网络或代理设置", action, code)
+            }
+        }
+        ureq::Error::Status(code, _) => {
+            format!("{}：GitHub 返回 HTTP {}", action, code)
+        }
+        ureq::Error::Transport(t) => format!("{}：{}", action, t),
+    }
+}
+
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let idx = url.find(marker)?;
+    let tail = &url[idx + marker.len()..];
+    let tag = tail
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn parse_assets_from_expanded_html(html: &str, tag_name: &str) -> Vec<GithubAsset> {
+    let prefix = format!("/{}/releases/download/{}/", REPO_OWNER_AND_NAME, tag_name);
+    let mut assets = Vec::new();
+    let mut search_from = 0usize;
+
+    while let Some(rel_pos) = html[search_from..].find(&prefix) {
+        let start = search_from + rel_pos;
+        let after_prefix = start + prefix.len();
+        let end_rel = html[after_prefix..]
+            .find(['"', '\'', '<', '>', ' ', '\n', '\r'])
+            .unwrap_or(html.len() - after_prefix);
+        let raw_name = &html[after_prefix..after_prefix + end_rel];
+        let name = raw_name.split(['?', '#']).next().unwrap_or("").trim();
+
+        if !name.is_empty() && !assets.iter().any(|a: &GithubAsset| a.name == name) {
+            assets.push(GithubAsset {
+                name: name.to_string(),
+                browser_download_url: format!(
+                    "https://github.com/{}/releases/download/{}/{}",
+                    REPO_OWNER_AND_NAME, tag_name, name
+                ),
+                size: 0,
+            });
+        }
+        search_from = after_prefix + end_rel;
+    }
+
+    assets
+}
+
+fn check_for_updates_via_web_fallback(
+    agent: &ureq::Agent,
+    ua: &str,
+    current: &str,
+) -> Result<UpdateInfo, String> {
+    #[derive(Debug, Deserialize)]
+    struct WebLatestJson {
+        tag_name: Option<String>,
+    }
+
+    let resp = agent
+        .get(REPO_LATEST_RELEASE_WEB)
+        .set("User-Agent", ua)
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|e| format_github_error("备用通道检查更新失败", &e))?;
+
+    let final_url = resp.get_url().to_string();
+    let tag_from_url = extract_tag_from_release_url(&final_url);
+    let tag_from_json = resp
+        .into_json::<WebLatestJson>()
+        .ok()
+        .and_then(|j| j.tag_name)
+        .filter(|s| !s.trim().is_empty());
+
+    let tag_name = tag_from_json
+        .or(tag_from_url)
+        .ok_or_else(|| "备用通道未能解析到最新版本号".to_string())?;
+
+    let latest_clean = tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(current, &latest_clean);
+    let release_url = format!(
+        "https://github.com/{}/releases/tag/{}",
+        REPO_OWNER_AND_NAME, tag_name
+    );
+
+    let mut assets = Vec::new();
+    if has_update {
+        let expanded_url = format!(
+            "https://github.com/{}/releases/expanded_assets/{}",
+            REPO_OWNER_AND_NAME, tag_name
+        );
+        if let Ok(asset_resp) = agent.get(&expanded_url).set("User-Agent", ua).call() {
+            if let Ok(html) = asset_resp.into_string() {
+                assets = parse_assets_from_expanded_html(&html, &tag_name);
+            }
+        }
+    }
+
+    let picked = pick_platform_asset(&assets);
+    let release_notes = format!(
+        "### DeskBox v{}\n\n> 当前网络节点触发了 GitHub API 匿名限流，已自动通过备用通道获取最新版本信息。\n\n- 可直接点击右上角 **立即更新** 下载安装包，或点击 **前往 GitHub 查看** 阅读完整更新日志。",
+        latest_clean
+    );
+
+    Ok(UpdateInfo {
+        current_version: current.to_string(),
+        latest_version: latest_clean,
+        has_update,
+        release_name: format!("DeskBox {}", tag_name),
+        release_notes,
+        release_url,
+        download_url: picked.map(|a| a.browser_download_url.clone()),
+        asset_name: picked.map(|a| a.name.clone()),
+        asset_size: picked.and_then(|a| if a.size > 0 { Some(a.size) } else { None }),
+    })
+}
+
 pub fn test_github_connection(proxy_url: Option<&str>) -> Result<String, String> {
     let current = env!("CARGO_PKG_VERSION");
     let ua = format!("DeskBox/{}", current);
     let agent = build_http_agent(proxy_url, 10, 15)?;
     let started = Instant::now();
 
+    // 使用网页 Releases 入口测速，避免消耗 api.github.com 匿名限流配额
     agent
-        .get(REPO_LATEST_RELEASE_API)
+        .get(REPO_LATEST_RELEASE_WEB)
         .set("User-Agent", &ua)
-        .set("Accept", "application/vnd.github+json")
+        .set("Accept", "application/json")
         .call()
-        .map_err(|e| format!("连接 GitHub 失败：{}", e))?;
+        .map_err(|e| format_github_error("连接 GitHub 失败", &e))?;
 
     let elapsed_ms = started.elapsed().as_millis();
     Ok(format!("连接 GitHub 成功（延迟 {}ms）", elapsed_ms))
@@ -130,12 +295,25 @@ pub fn check_for_updates(proxy_url: Option<&str>) -> Result<UpdateInfo, String> 
 
     let agent = build_http_agent(proxy_url, 10, 15)?;
 
-    let resp = agent
+    let api_result = agent
         .get(REPO_LATEST_RELEASE_API)
         .set("User-Agent", &ua)
         .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("检查更新失败：{}", e))?;
+        .call();
+
+    let resp = match api_result {
+        Ok(r) => r,
+        Err(err) => {
+            if is_github_rate_limited(&err) {
+                if let Ok(fallback_info) =
+                    check_for_updates_via_web_fallback(&agent, &ua, &current)
+                {
+                    return Ok(fallback_info);
+                }
+            }
+            return Err(format_github_error("检查更新失败", &err));
+        }
+    };
 
     let release: GithubRelease = resp
         .into_json()
@@ -375,5 +553,42 @@ mod tests {
         assert!(!is_newer_version("1.1.0", "1.1.0"));
         assert!(!is_newer_version("1.1.0", "1.0.9"));
         assert!(!is_newer_version("2.0.0", "v1.9.9"));
+    }
+
+    #[test]
+    fn test_extract_tag_from_release_url() {
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/fengfengzhidao/DeskBox/releases/tag/v1.8.0"
+            ),
+            Some("v1.8.0".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/fengfengzhidao/DeskBox/releases/tag/v1.8.1?foo=bar"
+            ),
+            Some("v1.8.1".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/fengfengzhidao/DeskBox/releases"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_parse_assets_from_expanded_html() {
+        let html = r#"
+            <a href="/fengfengzhidao/DeskBox/releases/download/v1.8.0/DeskBox_1.8.0_x64-setup.exe">exe</a>
+            <a href="/fengfengzhidao/DeskBox/releases/download/v1.8.0/DeskBox_1.8.0_x64_en-US.msi">msi</a>
+            <a href="/fengfengzhidao/DeskBox/releases/download/v1.8.0/DeskBox_1.8.0_x64-setup.exe">dup</a>
+        "#;
+        let assets = parse_assets_from_expanded_html(html, "v1.8.0");
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].name, "DeskBox_1.8.0_x64-setup.exe");
+        assert_eq!(
+            assets[0].browser_download_url,
+            "https://github.com/fengfengzhidao/DeskBox/releases/download/v1.8.0/DeskBox_1.8.0_x64-setup.exe"
+        );
+        assert_eq!(assets[1].name, "DeskBox_1.8.0_x64_en-US.msi");
     }
 }
