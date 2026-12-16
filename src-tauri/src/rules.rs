@@ -44,6 +44,8 @@ pub struct Fence {
     pub auto_sort: bool,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
+    pub vault_folder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

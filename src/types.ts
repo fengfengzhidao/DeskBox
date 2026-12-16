@@ -40,6 +40,7 @@ export interface Fence {
   sort_dirs_first?: boolean | null;
   auto_sort?: boolean;
   hidden?: boolean;
+  vault_folder?: string | null;
 }
 
 export interface FenceLayoutEntry {

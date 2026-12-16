@@ -327,8 +327,12 @@ export const App: React.FC = () => {
               });
               organizedCount += 1;
             } else {
+              const targetFence = latestCfg.fences.find(
+                (f) => f.id === target.fenceId
+              );
               const stashedPath = await invoke<string>("stash_desktop_file", {
                 path: item.path,
+                fenceFolder: targetFence?.vault_folder ?? null,
               });
               const list = stashedByTab.get(target.tabId) ?? [];
               list.push(stashedPath);
@@ -547,6 +551,9 @@ export const App: React.FC = () => {
             [string[], boolean, string[]]
           >("paste_files_from_clipboard", {
             targetDir: targetFolderPath,
+            fenceFolder: targetFolderPath
+              ? null
+              : targetFence.vault_folder ?? null,
           });
           if (pastedPaths.length === 0) return;
 
@@ -620,13 +627,15 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selection, activeFenceId, persistConfig, refreshAllFiles]);
 
-  // Initial load
+  // Initial load: ensure each fence has its dedicated vault folder and migrate legacy flat items
   useEffect(() => {
-    invoke<AppConfig>("load_app_config").then((cfg) => {
-      setConfig(cfg);
-      configRef.current = cfg;
-      refreshAllFiles(cfg);
-    });
+    invoke<AppConfig>("sync_fence_vault_dirs")
+      .catch(() => invoke<AppConfig>("load_app_config"))
+      .then((cfg) => {
+        setConfig(cfg);
+        configRef.current = cfg;
+        refreshAllFiles(cfg);
+      });
   }, [refreshAllFiles]);
 
   const handlePopoverOpenChange = useCallback(
@@ -810,6 +819,27 @@ export const App: React.FC = () => {
               return;
             }
 
+            // Ensure target fence has a dedicated vault folder
+            let targetVaultFolder = target.vault_folder ?? null;
+            if (!targetVaultFolder) {
+              try {
+                const title =
+                  target.tabs.find((t) => !t.mapped_path)?.title ??
+                  target.tabs[0]?.title ??
+                  target.id;
+                targetVaultFolder = await invoke<string>(
+                  "ensure_fence_vault_dir",
+                  {
+                    fenceId: target.id,
+                    fenceTitle: title,
+                    existingFolder: null,
+                  }
+                );
+              } catch (err) {
+                console.error("Failed to ensure fence vault dir:", err);
+              }
+            }
+
             // Stash user Desktop files into vault in parallel; skip any path that fails (e.g. already moved)
             const stashResults = await Promise.all(
               uniqueRawPaths.map(async (rawPath) => {
@@ -817,6 +847,7 @@ export const App: React.FC = () => {
                 try {
                   return await invoke<string>("stash_desktop_file", {
                     path: rawPath,
+                    fenceFolder: targetVaultFolder,
                   });
                 } catch {
                   return null;
@@ -848,6 +879,10 @@ export const App: React.FC = () => {
             const latestCfg = configRef.current ?? cfg;
             const nextFences = latestCfg.fences.map((f) => ({
               ...f,
+              vault_folder:
+                f.id === target.id && targetVaultFolder
+                  ? targetVaultFolder
+                  : f.vault_folder,
               tabs: f.tabs.map((t) => {
                 if (t.mapped_path) return t;
                 const filtered = t.item_paths.filter(
@@ -1299,10 +1334,29 @@ export const App: React.FC = () => {
       setBodyMenu(null);
       isDroppingRef.current = true;
       try {
+        const targetFence = configRef.current?.fences.find(
+          (f) => f.id === fenceId
+        );
+        let targetVaultFolder = !folderPath
+          ? targetFence?.vault_folder ?? null
+          : null;
+        if (!folderPath && targetFence && !targetVaultFolder) {
+          const title =
+            targetFence.tabs.find((t) => !t.mapped_path)?.title ??
+            targetFence.tabs[0]?.title ??
+            targetFence.id;
+          targetVaultFolder = await invoke<string>("ensure_fence_vault_dir", {
+            fenceId: targetFence.id,
+            fenceTitle: title,
+            existingFolder: null,
+          }).catch(() => null);
+        }
+
         const createdPath = await invoke<string>("create_new_entry", {
           targetDir: folderPath,
           isDir,
           baseName,
+          fenceFolder: targetVaultFolder,
         });
 
         if (!folderPath) {
@@ -1324,6 +1378,7 @@ export const App: React.FC = () => {
                 ? f
                 : {
                     ...f,
+                    vault_folder: targetVaultFolder ?? f.vault_folder,
                     tabs: f.tabs.map((t) =>
                       t.id !== tab.id || t.mapped_path
                         ? t
@@ -1362,10 +1417,29 @@ export const App: React.FC = () => {
     setBodyMenu(null);
     isDroppingRef.current = true;
     try {
+      const targetFence = configRef.current?.fences.find(
+        (f) => f.id === fenceId
+      );
+      let targetVaultFolder = !folderPath
+        ? targetFence?.vault_folder ?? null
+        : null;
+      if (!folderPath && targetFence && !targetVaultFolder) {
+        const title =
+          targetFence.tabs.find((t) => !t.mapped_path)?.title ??
+          targetFence.tabs[0]?.title ??
+          targetFence.id;
+        targetVaultFolder = await invoke<string>("ensure_fence_vault_dir", {
+          fenceId: targetFence.id,
+          fenceTitle: title,
+          existingFolder: null,
+        }).catch(() => null);
+      }
+
       const [pastedPaths, isCut, movedSources] = await invoke<
         [string[], boolean, string[]]
       >("paste_files_from_clipboard", {
         targetDir: folderPath,
+        fenceFolder: targetVaultFolder,
       });
       if (pastedPaths.length === 0) return;
 
@@ -1428,6 +1502,61 @@ export const App: React.FC = () => {
     }
   }, [bodyMenu, persistConfig, refreshAllFiles]);
 
+  const openFenceCurrentFolder = useCallback(
+    async (fenceId: string, explicitFolderPath: string | null = null) => {
+      const latestCfg = configRef.current;
+      const fence = latestCfg?.fences.find((f) => f.id === fenceId);
+
+      let folderPath = explicitFolderPath;
+      if (!folderPath && fence) {
+        const cardEl = document.querySelector<HTMLElement>(
+          `[data-fence-id="${fence.id}"]`
+        );
+        const activeTab =
+          fence.tabs.find((t) => t.id === fence.active_tab_id) ?? fence.tabs[0];
+        folderPath =
+          cardEl?.dataset.dropFolderPath || activeTab?.mapped_path || null;
+      }
+
+      if (folderPath) {
+        invoke("open_item", { path: folderPath }).catch(console.error);
+        return;
+      }
+
+      if (!fence) return;
+      const title =
+        fence.tabs.find((t) => !t.mapped_path)?.title ??
+        fence.tabs[0]?.title ??
+        fence.id;
+      try {
+        const [folderName] = await invoke<[string, string]>(
+          "open_fence_vault_dir",
+          {
+            fenceId: fence.id,
+            fenceTitle: title,
+            existingFolder: fence.vault_folder ?? null,
+          }
+        );
+        if (latestCfg && fence.vault_folder !== folderName) {
+          const nextFences = latestCfg.fences.map((f) =>
+            f.id === fence.id ? { ...f, vault_folder: folderName } : f
+          );
+          persistConfig({ ...latestCfg, fences: nextFences });
+        }
+      } catch (err) {
+        console.error("Failed to open current fence vault folder:", err);
+      }
+    },
+    [persistConfig]
+  );
+
+  const handleOpenCurrentFolderInBody = useCallback(async () => {
+    if (!bodyMenu) return;
+    const { fenceId, folderPath } = bodyMenu;
+    setBodyMenu(null);
+    await openFenceCurrentFolder(fenceId, folderPath);
+  }, [bodyMenu, openFenceCurrentFolder]);
+
   const handleRefreshBody = useCallback(async () => {
     setBodyMenu(null);
     if (configRef.current) {
@@ -1439,6 +1568,16 @@ export const App: React.FC = () => {
   if (!config) return null;
 
   const handleUpdateFence = (updated: Fence) => {
+    const prevFence = config.fences.find((f) => f.id === updated.id);
+    const prevTitle =
+      prevFence?.tabs.find((t) => !t.mapped_path)?.title ??
+      prevFence?.tabs[0]?.title ??
+      "";
+    const nextTitle =
+      updated.tabs.find((t) => !t.mapped_path)?.title ??
+      updated.tabs[0]?.title ??
+      "";
+
     const nextFences = config.fences.map((f) =>
       f.id === updated.id ? updated : f
     );
@@ -1461,52 +1600,226 @@ export const App: React.FC = () => {
       fences: nextFences,
       display_layouts: nextDisplayLayouts,
     });
+
+    // Keep fence's vault folder name in sync when primary regular tab is renamed
+    if (
+      prevFence?.vault_folder &&
+      prevTitle &&
+      nextTitle &&
+      prevTitle !== nextTitle
+    ) {
+      const oldFolder = prevFence.vault_folder;
+      invoke<[string, string, string] | null>("rename_fence_vault_dir", {
+        fenceId: updated.id,
+        oldFolder,
+        newTitle: nextTitle,
+      })
+        .then((res) => {
+          if (!res) return;
+          const [newFolder, oldDirPath, newDirPath] = res;
+          const oldPrefixLower = oldDirPath.toLowerCase();
+          const rewritePath = (p: string) => {
+            const pLower = p.toLowerCase();
+            if (
+              pLower === oldPrefixLower ||
+              pLower.startsWith(oldPrefixLower + "\\") ||
+              pLower.startsWith(oldPrefixLower + "/")
+            ) {
+              return newDirPath + p.slice(oldDirPath.length);
+            }
+            return p;
+          };
+          const latestCfg = configRef.current;
+          if (!latestCfg) return;
+          const syncedFences = latestCfg.fences.map((f) =>
+            f.id !== updated.id
+              ? f
+              : {
+                  ...f,
+                  vault_folder: newFolder,
+                  tabs: f.tabs.map((t) =>
+                    t.mapped_path
+                      ? t
+                      : { ...t, item_paths: t.item_paths.map(rewritePath) }
+                  ),
+                }
+          );
+          const syncedCfg = { ...latestCfg, fences: syncedFences };
+          persistConfig(syncedCfg);
+          refreshAllFiles(syncedCfg);
+        })
+        .catch(console.error);
+    }
   };
 
-  const handleDropItems = (
+  const handleDropItems = async (
     itemPaths: string[],
     targetFenceId: string,
     targetTabId: string
   ) => {
-    const moveSet = new Set(itemPaths);
-    const nextFences = config.fences.map((f) => ({
+    const latestCfg = configRef.current ?? config;
+    const targetFence = latestCfg.fences.find((f) => f.id === targetFenceId);
+    let targetVaultFolder = targetFence?.vault_folder ?? null;
+    if (targetFence && !targetVaultFolder) {
+      const title =
+        targetFence.tabs.find((t) => !t.mapped_path)?.title ??
+        targetFence.tabs[0]?.title ??
+        targetFence.id;
+      targetVaultFolder = await invoke<string>("ensure_fence_vault_dir", {
+        fenceId: targetFence.id,
+        fenceTitle: title,
+        existingFolder: null,
+      }).catch(() => null);
+    }
+
+    const finalPaths: string[] = [];
+    const oldSet = new Set(itemPaths.map((p) => p.toLowerCase()));
+    if (targetVaultFolder) {
+      isDroppingRef.current = true;
+      try {
+        for (const p of itemPaths) {
+          try {
+            const moved = await invoke<string>("move_vault_item_to_fence", {
+              path: p,
+              fenceFolder: targetVaultFolder,
+            });
+            finalPaths.push(moved);
+          } catch {
+            finalPaths.push(p);
+          }
+        }
+        const changedPaths = finalPaths.filter(
+          (p, i) => p.toLowerCase() !== itemPaths[i].toLowerCase()
+        );
+        if (changedPaths.length > 0) {
+          const loaded = await invoke<DesktopItem[]>("get_items_by_paths", {
+            paths: changedPaths,
+          }).catch(() => []);
+          if (loaded.length > 0) {
+            setExtraItems((prev) => {
+              const next = { ...prev };
+              for (const it of loaded) next[it.path] = it;
+              return next;
+            });
+          }
+        }
+      } finally {
+        setTimeout(() => {
+          isDroppingRef.current = false;
+        }, 500);
+      }
+    } else {
+      finalPaths.push(...itemPaths);
+    }
+
+    const finalSet = new Set(finalPaths.map((p) => p.toLowerCase()));
+    const cfgNow = configRef.current ?? latestCfg;
+    const nextFences = cfgNow.fences.map((f) => ({
       ...f,
+      vault_folder:
+        f.id === targetFenceId && targetVaultFolder
+          ? targetVaultFolder
+          : f.vault_folder,
       tabs: f.tabs.map((t) => {
         if (t.mapped_path) return t;
-        const filtered = t.item_paths.filter((p) => !moveSet.has(p));
+        const filtered = t.item_paths.filter(
+          (p) => !oldSet.has(p.toLowerCase()) && !finalSet.has(p.toLowerCase())
+        );
         if (f.id === targetFenceId && t.id === targetTabId) {
-          return { ...t, item_paths: [...filtered, ...itemPaths] };
+          return { ...t, item_paths: [...filtered, ...finalPaths] };
         }
         return { ...t, item_paths: filtered };
       }),
     }));
-    persistConfig({ ...config, fences: nextFences });
+    persistConfig({ ...cfgNow, fences: nextFences });
   };
 
-  const handleReorderItems = (
+  const handleReorderItems = async (
     sourcePaths: string[],
     targetPath: string,
     targetFenceId: string,
     targetTabId: string
   ) => {
-    const moveSet = new Set(sourcePaths);
-    const nextFences = config.fences.map((f) => ({
+    const latestCfg = configRef.current ?? config;
+    const targetFence = latestCfg.fences.find((f) => f.id === targetFenceId);
+    let targetVaultFolder = targetFence?.vault_folder ?? null;
+    if (targetFence && !targetVaultFolder) {
+      const title =
+        targetFence.tabs.find((t) => !t.mapped_path)?.title ??
+        targetFence.tabs[0]?.title ??
+        targetFence.id;
+      targetVaultFolder = await invoke<string>("ensure_fence_vault_dir", {
+        fenceId: targetFence.id,
+        fenceTitle: title,
+        existingFolder: null,
+      }).catch(() => null);
+    }
+
+    const finalPaths: string[] = [];
+    const oldSet = new Set(sourcePaths.map((p) => p.toLowerCase()));
+    if (targetVaultFolder) {
+      isDroppingRef.current = true;
+      try {
+        for (const p of sourcePaths) {
+          try {
+            const moved = await invoke<string>("move_vault_item_to_fence", {
+              path: p,
+              fenceFolder: targetVaultFolder,
+            });
+            finalPaths.push(moved);
+          } catch {
+            finalPaths.push(p);
+          }
+        }
+        const changedPaths = finalPaths.filter(
+          (p, i) => p.toLowerCase() !== sourcePaths[i].toLowerCase()
+        );
+        if (changedPaths.length > 0) {
+          const loaded = await invoke<DesktopItem[]>("get_items_by_paths", {
+            paths: changedPaths,
+          }).catch(() => []);
+          if (loaded.length > 0) {
+            setExtraItems((prev) => {
+              const next = { ...prev };
+              for (const it of loaded) next[it.path] = it;
+              return next;
+            });
+          }
+        }
+      } finally {
+        setTimeout(() => {
+          isDroppingRef.current = false;
+        }, 500);
+      }
+    } else {
+      finalPaths.push(...sourcePaths);
+    }
+
+    const finalSet = new Set(finalPaths.map((p) => p.toLowerCase()));
+    const cfgNow = configRef.current ?? latestCfg;
+    const nextFences = cfgNow.fences.map((f) => ({
       ...f,
+      vault_folder:
+        f.id === targetFenceId && targetVaultFolder
+          ? targetVaultFolder
+          : f.vault_folder,
       tabs: f.tabs.map((t) => {
         if (t.mapped_path) return t;
-        const withoutSource = t.item_paths.filter((p) => !moveSet.has(p));
+        const withoutSource = t.item_paths.filter(
+          (p) => !oldSet.has(p.toLowerCase()) && !finalSet.has(p.toLowerCase())
+        );
         if (f.id === targetFenceId && t.id === targetTabId) {
           const targetIdx = withoutSource.indexOf(targetPath);
           if (targetIdx >= 0) {
-            withoutSource.splice(targetIdx, 0, ...sourcePaths);
+            withoutSource.splice(targetIdx, 0, ...finalPaths);
           } else {
-            withoutSource.push(...sourcePaths);
+            withoutSource.push(...finalPaths);
           }
         }
         return { ...t, item_paths: withoutSource };
       }),
     }));
-    persistConfig({ ...config, fences: nextFences });
+    persistConfig({ ...cfgNow, fences: nextFences });
   };
 
   const handleStartPointerDrag = (
@@ -1872,11 +2185,28 @@ export const App: React.FC = () => {
 
         isDroppingRef.current = true;
         try {
+          const targetFenceObj = configRef.current?.fences.find(
+            (f) => f.id === targetFenceId
+          );
+          let targetVaultFolder = targetFenceObj?.vault_folder ?? null;
+          if (targetFenceObj && !targetVaultFolder) {
+            const title =
+              targetFenceObj.tabs.find((t) => !t.mapped_path)?.title ??
+              targetFenceObj.tabs[0]?.title ??
+              targetFenceObj.id;
+            targetVaultFolder = await invoke<string>("ensure_fence_vault_dir", {
+              fenceId: targetFenceObj.id,
+              fenceTitle: title,
+              existingFolder: null,
+            }).catch(() => null);
+          }
+
           const vaultedPaths: string[] = [];
           for (const dragIt of itemsToDrag) {
             try {
               const vaultedPath = await invoke<string>("move_item_to_vault", {
                 path: dragIt.path,
+                fenceFolder: targetVaultFolder,
               });
               vaultedPaths.push(vaultedPath);
             } catch (err) {
@@ -2064,11 +2394,13 @@ export const App: React.FC = () => {
     window.addEventListener("mouseup", onMouseUp);
   };
 
-  const handleCreateFenceFromOverlay = () => {
+  const handleCreateFenceFromOverlay = async () => {
     setFenceMenu(null);
     const latestCfg = configRef.current ?? config;
     const idx = latestCfg.fences.length + 1;
+    const fenceId = `fence-${Date.now()}`;
     const tabId = `tab-${Date.now()}`;
+    const title = `分区 ${idx}`;
     const width = 340;
     const height = 280;
     const primaryMonitor =
@@ -2083,8 +2415,14 @@ export const App: React.FC = () => {
       primaryMonitor
     );
 
+    const vaultFolder = await invoke<string>("ensure_fence_vault_dir", {
+      fenceId,
+      fenceTitle: title,
+      existingFolder: null,
+    }).catch(() => null);
+
     const newFence: Fence = {
-      id: `fence-${Date.now()}`,
+      id: fenceId,
       x,
       y,
       width,
@@ -2094,7 +2432,7 @@ export const App: React.FC = () => {
       tabs: [
         {
           id: tabId,
-          title: `分区 ${idx}`,
+          title,
           mapped_path: null,
           item_paths: [],
         },
@@ -2102,6 +2440,7 @@ export const App: React.FC = () => {
       active_tab_id: tabId,
       view_mode: "grid",
       locked: false,
+      vault_folder: vaultFolder,
     };
     persistConfig({ ...latestCfg, fences: [...latestCfg.fences, newFence] });
   };
@@ -2150,6 +2489,14 @@ export const App: React.FC = () => {
       }, 600);
     }
 
+    const removedFence =
+      targetFence && targetFence.tabs.length <= 1 ? targetFence : null;
+    if (removedFence?.vault_folder) {
+      invoke("remove_empty_fence_vault_dir", {
+        folderName: removedFence.vault_folder,
+      }).catch(console.error);
+    }
+
     const nextFences = latestCfg.fences
       .map((f) => {
         if (f.id !== fenceId) return f;
@@ -2184,6 +2531,11 @@ export const App: React.FC = () => {
         } catch {
           // ignore non-vault paths
         }
+      }
+      if (target.vault_folder) {
+        invoke("remove_empty_fence_vault_dir", {
+          folderName: target.vault_folder,
+        }).catch(console.error);
       }
       setTimeout(() => {
         isDroppingRef.current = false;
@@ -2392,11 +2744,24 @@ export const App: React.FC = () => {
         window.dispatchEvent(new Event("deskbox-refresh-browse"));
       } else if (fromFolder) {
         // Move from mapped folder / subfolder into regular vault tab
+        let targetVaultFolder = targetFence.vault_folder ?? null;
+        if (!targetVaultFolder) {
+          const title =
+            targetFence.tabs.find((t) => !t.mapped_path)?.title ??
+            targetFence.tabs[0]?.title ??
+            targetFence.id;
+          targetVaultFolder = await invoke<string>("ensure_fence_vault_dir", {
+            fenceId: targetFence.id,
+            fenceTitle: title,
+            existingFolder: null,
+          }).catch(() => null);
+        }
         const vaultedPaths: string[] = [];
         for (const it of items) {
           try {
             const vp = await invoke<string>("move_item_to_vault", {
               path: it.path,
+              fenceFolder: targetVaultFolder,
             });
             vaultedPaths.push(vp);
           } catch (err) {
@@ -2439,16 +2804,64 @@ export const App: React.FC = () => {
           window.dispatchEvent(new Event("deskbox-refresh-browse"));
         }
       } else {
-        // Move between two regular vault tabs (pure config update)
-        const movePaths = items.map((i) => i.path);
+        // Move between two regular vault tabs (also move vaulted files into target fence's folder)
+        let targetVaultFolder = targetFence.vault_folder ?? null;
+        if (!targetVaultFolder) {
+          const title =
+            targetFence.tabs.find((t) => !t.mapped_path)?.title ??
+            targetFence.tabs[0]?.title ??
+            targetFence.id;
+          targetVaultFolder = await invoke<string>("ensure_fence_vault_dir", {
+            fenceId: targetFence.id,
+            fenceTitle: title,
+            existingFolder: null,
+          }).catch(() => null);
+        }
+        const oldPaths = items.map((i) => i.path);
+        const movePaths: string[] = [];
+        for (const p of oldPaths) {
+          if (targetVaultFolder) {
+            try {
+              const moved = await invoke<string>("move_vault_item_to_fence", {
+                path: p,
+                fenceFolder: targetVaultFolder,
+              });
+              movePaths.push(moved);
+            } catch {
+              movePaths.push(p);
+            }
+          } else {
+            movePaths.push(p);
+          }
+        }
+        const changedPaths = movePaths.filter(
+          (p, i) => p.toLowerCase() !== oldPaths[i].toLowerCase()
+        );
+        if (changedPaths.length > 0) {
+          const loaded = await invoke<DesktopItem[]>("get_items_by_paths", {
+            paths: changedPaths,
+          }).catch(() => []);
+          if (loaded.length > 0) {
+            setExtraItems((prev) => {
+              const next = { ...prev };
+              for (const it of loaded) next[it.path] = it;
+              return next;
+            });
+          }
+        }
+        const oldSet = new Set(oldPaths.map((p) => p.toLowerCase()));
         const moveSet = new Set(movePaths.map((p) => p.toLowerCase()));
         const cfgNow = configRef.current ?? latestCfg;
         const nextFences = cfgNow.fences.map((f) => ({
           ...f,
+          vault_folder:
+            f.id === targetFenceId && targetVaultFolder
+              ? targetVaultFolder
+              : f.vault_folder,
           tabs: f.tabs.map((t) => {
             if (t.mapped_path) return t;
             const cleaned = t.item_paths.filter(
-              (p) => !moveSet.has(p.toLowerCase())
+              (p) => !oldSet.has(p.toLowerCase()) && !moveSet.has(p.toLowerCase())
             );
             if (f.id === targetFenceId && t.id === targetTabId) {
               return { ...t, item_paths: [...cleaned, ...movePaths] };
@@ -2732,7 +3145,7 @@ export const App: React.FC = () => {
       {bodyMenu && (
         <div
           className="item-context-menu"
-          style={getContextMenuStyle(bodyMenu.x, bodyMenu.y, 210, 175)}
+          style={getContextMenuStyle(bodyMenu.x, bodyMenu.y, 210, 210)}
           onClick={(e) => e.stopPropagation()}
         >
           <button
@@ -2749,6 +3162,9 @@ export const App: React.FC = () => {
             <ClipboardPaste size={13} /> 粘贴
           </button>
           <div className="context-divider" />
+          <button onClick={handleOpenCurrentFolderInBody}>
+            <FolderOpen size={13} /> 打开当前文件夹
+          </button>
           <button onClick={handleRefreshBody}>
             <RefreshCw size={13} /> 刷新
           </button>
@@ -2777,7 +3193,7 @@ export const App: React.FC = () => {
       {fenceMenu && (
         <div
           className="item-context-menu"
-          style={getContextMenuStyle(fenceMenu.x, fenceMenu.y, 196, 180)}
+          style={getContextMenuStyle(fenceMenu.x, fenceMenu.y, 196, 215)}
           onClick={(e) => e.stopPropagation()}
         >
           <button onClick={handleCreateFenceFromOverlay}>
@@ -2785,6 +3201,15 @@ export const App: React.FC = () => {
           </button>
           <button onClick={() => handleAddTabFromMenu(fenceMenu.fenceId)}>
             <Plus size={13} /> 添加标签
+          </button>
+          <button
+            onClick={() => {
+              const targetId = fenceMenu.fenceId;
+              setFenceMenu(null);
+              openFenceCurrentFolder(targetId);
+            }}
+          >
+            <FolderOpen size={13} /> 打开当前文件夹
           </button>
           <button
             onClick={() => {

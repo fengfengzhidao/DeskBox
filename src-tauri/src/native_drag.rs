@@ -346,7 +346,12 @@ mod win32_drag {
                 // Clean up empty vault slot-* directory if the file was moved out
                 if let Some(parent) = path.parent() {
                     let parent_lower = parent.to_string_lossy().to_lowercase();
-                    if parent_lower.starts_with(&vault_lower) && parent != vault_dir {
+                    let is_slot_dir = parent
+                        .file_name()
+                        .map(|n| n.to_string_lossy().starts_with("slot-"))
+                        .unwrap_or(false);
+                    if is_slot_dir && parent_lower.starts_with(&vault_lower) && parent != vault_dir
+                    {
                         let _ = std::fs::remove_dir(parent);
                     }
                 }

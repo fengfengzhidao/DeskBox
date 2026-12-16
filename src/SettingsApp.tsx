@@ -415,6 +415,7 @@ export const SettingsApp: React.FC = () => {
   const handleCreateFence = async () => {
     const idx = config.fences.length + 1;
     const title = newFenceTitle.trim() || `分区 ${idx}`;
+    const fenceId = `fence-${Date.now()}`;
     const tabId = `tab-${Date.now()}`;
     const width = 340;
     const height = 280;
@@ -423,8 +424,13 @@ export const SettingsApp: React.FC = () => {
       height,
       config.fences.length
     );
+    const vaultFolder = await invoke<string>("ensure_fence_vault_dir", {
+      fenceId,
+      fenceTitle: title,
+      existingFolder: null,
+    }).catch(() => null);
     const newFence: Fence = {
-      id: `fence-${Date.now()}`,
+      id: fenceId,
       x,
       y,
       width,
@@ -442,6 +448,7 @@ export const SettingsApp: React.FC = () => {
       active_tab_id: tabId,
       view_mode: "grid",
       locked: false,
+      vault_folder: vaultFolder,
     };
     persistConfig({ ...config, fences: [...config.fences, newFence] });
     setNewFenceTitle("");
@@ -531,6 +538,11 @@ export const SettingsApp: React.FC = () => {
         .filter((t) => !t.mapped_path)
         .flatMap((t) => t.item_paths);
       await restorePathsToDesktop(paths);
+      if (target.vault_folder) {
+        invoke("remove_empty_fence_vault_dir", {
+          folderName: target.vault_folder,
+        }).catch(console.error);
+      }
     }
     persistConfig({
       ...config,
@@ -543,6 +555,11 @@ export const SettingsApp: React.FC = () => {
     const targetTab = targetFence?.tabs.find((t) => t.id === tabId);
     if (targetTab && !targetTab.mapped_path) {
       await restorePathsToDesktop(targetTab.item_paths);
+    }
+    if (targetFence && targetFence.tabs.length <= 1 && targetFence.vault_folder) {
+      invoke("remove_empty_fence_vault_dir", {
+        folderName: targetFence.vault_folder,
+      }).catch(console.error);
     }
     const nextFences = config.fences
       .map((f) => {
@@ -816,7 +833,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.8.2</div>
+            <div className="brand-sub">控制中心 v1.8.3</div>
           </div>
         </div>
 
@@ -2230,7 +2247,7 @@ export const SettingsApp: React.FC = () => {
                   </span>
                   <div className="setting-info">
                     <div className="setting-title">
-                      当前版本 v{updateInfo?.current_version ?? "1.8.2"}
+                      当前版本 v{updateInfo?.current_version ?? "1.8.3"}
                       {updateInfo?.has_update && (
                         <span className="update-new-badge">
                           新版本 v{updateInfo.latest_version}

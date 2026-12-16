@@ -725,6 +725,345 @@ pub fn vault_root(app: &AppHandle) -> PathBuf {
     dir
 }
 
+static VAULT_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn is_valid_single_folder_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return false;
+    }
+    const INVALID_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+    if trimmed.chars().any(|c| INVALID_CHARS.contains(&c)) {
+        return false;
+    }
+    if trimmed.to_lowercase().starts_with("slot-") {
+        return false;
+    }
+    true
+}
+
+fn sanitize_vault_folder_name(title: &str, fallback_id: &str) -> String {
+    const INVALID_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+
+    let clean = |raw: &str| -> String {
+        let replaced: String = raw
+            .trim()
+            .chars()
+            .map(|c| if INVALID_CHARS.contains(&c) || c.is_control() { '_' } else { c })
+            .collect();
+        let trimmed = replaced.trim_matches(|c: char| c == ' ' || c == '.').to_string();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.to_lowercase().starts_with("slot-")
+            || RESERVED.iter().any(|r| trimmed.eq_ignore_ascii_case(r))
+        {
+            String::new()
+        } else {
+            trimmed
+        }
+    };
+
+    let primary = clean(title);
+    if !primary.is_empty() {
+        return primary;
+    }
+    let fallback = clean(fallback_id);
+    if !fallback.is_empty() {
+        return fallback;
+    }
+    "分区".to_string()
+}
+
+fn allocate_unique_vault_folder_name(
+    vault_dir: &Path,
+    desired: &str,
+    used_lower: &HashSet<String>,
+) -> String {
+    let mut candidate = desired.to_string();
+    let mut idx = 2usize;
+    while used_lower.contains(&candidate.to_lowercase()) || vault_dir.join(&candidate).exists() {
+        candidate = format!("{} ({})", desired, idx);
+        idx += 1;
+    }
+    candidate
+}
+
+fn resolve_vault_target_dir(vault_dir: &Path, fence_folder: Option<&str>) -> PathBuf {
+    if let Some(folder) = fence_folder {
+        let trimmed = folder.trim();
+        if is_valid_single_folder_name(trimmed) {
+            let sub = vault_dir.join(trimmed);
+            let _ = fs::create_dir_all(&sub);
+            return sub;
+        }
+    }
+    let _ = fs::create_dir_all(vault_dir);
+    vault_dir.to_path_buf()
+}
+
+fn ensure_fence_vault_dir_with_root(
+    vault_dir: &Path,
+    fence_id: &str,
+    fence_title: &str,
+    existing_folder: Option<&str>,
+    used_folders: &[String],
+) -> Result<String, String> {
+    fs::create_dir_all(vault_dir).map_err(|e| format!("创建收纳仓根目录失败: {}", e))?;
+    if let Some(existing) = existing_folder {
+        let trimmed = existing.trim();
+        if is_valid_single_folder_name(trimmed) {
+            let dir = vault_dir.join(trimmed);
+            fs::create_dir_all(&dir).map_err(|e| format!("创建分区收纳目录失败: {}", e))?;
+            return Ok(trimmed.to_string());
+        }
+    }
+    let desired = sanitize_vault_folder_name(fence_title, fence_id);
+    let used_lower: HashSet<String> = used_folders
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let allocated = allocate_unique_vault_folder_name(vault_dir, &desired, &used_lower);
+    let dir = vault_dir.join(&allocated);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建分区收纳目录失败: {}", e))?;
+    Ok(allocated)
+}
+
+pub fn ensure_fence_vault_dir(
+    app: &AppHandle,
+    fence_id: &str,
+    fence_title: &str,
+    existing_folder: Option<&str>,
+) -> Result<String, String> {
+    let vault = vault_root(app);
+    let cfg = crate::rules::load_config(app);
+    let used: Vec<String> = cfg
+        .fences
+        .iter()
+        .filter(|f| f.id != fence_id)
+        .filter_map(|f| f.vault_folder.clone())
+        .collect();
+    ensure_fence_vault_dir_with_root(&vault, fence_id, fence_title, existing_folder, &used)
+}
+
+pub fn open_fence_vault_dir(
+    app: &AppHandle,
+    fence_id: &str,
+    fence_title: &str,
+    existing_folder: Option<&str>,
+) -> Result<(String, String), String> {
+    let folder_name = ensure_fence_vault_dir(app, fence_id, fence_title, existing_folder)?;
+    let full_path = vault_root(app).join(&folder_name);
+    let full_str = full_path.to_string_lossy().to_string();
+    open_shell_item(&full_str)?;
+    Ok((folder_name, full_str))
+}
+
+fn rename_fence_vault_dir_with_root(
+    vault_dir: &Path,
+    old_folder: &str,
+    new_title: &str,
+    used_folders: &[String],
+) -> Option<(String, String, String)> {
+    let old_trimmed = old_folder.trim();
+    if !is_valid_single_folder_name(old_trimmed) {
+        return None;
+    }
+    let old_path = vault_dir.join(old_trimmed);
+    if !old_path.exists() || !old_path.is_dir() {
+        return None;
+    }
+    let desired = sanitize_vault_folder_name(new_title, old_trimmed);
+    if desired.eq_ignore_ascii_case(old_trimmed) {
+        return None;
+    }
+    let used_lower: HashSet<String> = used_folders
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(old_trimmed))
+        .collect();
+    let new_folder = allocate_unique_vault_folder_name(vault_dir, &desired, &used_lower);
+    let new_path = vault_dir.join(&new_folder);
+    match fs::rename(&old_path, &new_path) {
+        Ok(()) => Some((
+            new_folder,
+            old_path.to_string_lossy().to_string(),
+            new_path.to_string_lossy().to_string(),
+        )),
+        Err(_) => None,
+    }
+}
+
+pub fn rename_fence_vault_dir(
+    app: &AppHandle,
+    fence_id: &str,
+    old_folder: &str,
+    new_title: &str,
+) -> Option<(String, String, String)> {
+    let vault = vault_root(app);
+    let cfg = crate::rules::load_config(app);
+    let used: Vec<String> = cfg
+        .fences
+        .iter()
+        .filter(|f| f.id != fence_id)
+        .filter_map(|f| f.vault_folder.clone())
+        .collect();
+    rename_fence_vault_dir_with_root(&vault, old_folder, new_title, &used)
+}
+
+pub fn remove_empty_fence_vault_dir(app: &AppHandle, folder_name: &str) {
+    let trimmed = folder_name.trim();
+    if !is_valid_single_folder_name(trimmed) {
+        return;
+    }
+    let dir = vault_root(app).join(trimmed);
+    if dir.exists() && dir.is_dir() {
+        let _ = fs::remove_dir(&dir);
+    }
+}
+
+fn sync_fences_vault_dirs_with_root(
+    config: &mut crate::rules::AppConfig,
+    vault_dir: &Path,
+) -> bool {
+    let _ = fs::create_dir_all(vault_dir);
+    let mut changed = false;
+
+    let mut used_lower: HashSet<String> = config
+        .fences
+        .iter()
+        .filter_map(|f| f.vault_folder.as_deref())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let vault_prefix = format!(
+        "{}{}",
+        vault_dir
+            .to_string_lossy()
+            .trim_end_matches(&['\\', '/'][..])
+            .to_lowercase(),
+        std::path::MAIN_SEPARATOR
+    );
+
+    for fence in &mut config.fences {
+        let has_regular_tab = fence.tabs.iter().any(|t| t.mapped_path.is_none());
+        if !has_regular_tab {
+            continue;
+        }
+
+        let folder_name = match fence.vault_folder.as_deref() {
+            Some(existing) if is_valid_single_folder_name(existing) => {
+                let name = existing.trim().to_string();
+                let _ = fs::create_dir_all(vault_dir.join(&name));
+                name
+            }
+            _ => {
+                let title = fence
+                    .tabs
+                    .iter()
+                    .find(|t| t.mapped_path.is_none())
+                    .or_else(|| fence.tabs.first())
+                    .map(|t| t.title.as_str())
+                    .unwrap_or(&fence.id);
+                let desired = sanitize_vault_folder_name(title, &fence.id);
+                let allocated = allocate_unique_vault_folder_name(vault_dir, &desired, &used_lower);
+                let _ = fs::create_dir_all(vault_dir.join(&allocated));
+                used_lower.insert(allocated.to_lowercase());
+                fence.vault_folder = Some(allocated.clone());
+                changed = true;
+                allocated
+            }
+        };
+
+        let target_dir = vault_dir.join(&folder_name);
+        let target_lower = target_dir
+            .to_string_lossy()
+            .trim_end_matches(&['\\', '/'][..])
+            .to_lowercase();
+        let target_prefix = format!("{}{}", target_lower, std::path::MAIN_SEPARATOR);
+
+        // Migrate any existing vaulted items of this fence into its dedicated folder
+        for tab in &mut fence.tabs {
+            if tab.mapped_path.is_some() {
+                continue;
+            }
+            for item_path in &mut tab.item_paths {
+                let src = PathBuf::from(&*item_path);
+                if !src.exists() {
+                    continue;
+                }
+                let src_lower = src.to_string_lossy().to_lowercase();
+                if !src_lower.starts_with(&vault_prefix) {
+                    continue;
+                }
+                if src_lower == target_lower || src_lower.starts_with(&target_prefix) {
+                    continue;
+                }
+                let Some(file_name) = src.file_name() else {
+                    continue;
+                };
+                let file_name_str = file_name.to_string_lossy();
+                let direct_dest = target_dir.join(file_name);
+                let use_direct = !direct_dest.exists() && !file_name_str.starts_with("slot-");
+                let (dest, created_slot): (PathBuf, Option<PathBuf>) = if use_direct {
+                    (direct_dest, None)
+                } else {
+                    let stamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let slot_dir = target_dir.join(format!("slot-{}", stamp));
+                    if fs::create_dir_all(&slot_dir).is_err() {
+                        continue;
+                    }
+                    (slot_dir.join(file_name), Some(slot_dir))
+                };
+
+                match fs::rename(&src, &dest) {
+                    Ok(()) => {
+                        if let Some(old_parent) = src.parent() {
+                            if old_parent
+                                .file_name()
+                                .map(|n| n.to_string_lossy().starts_with("slot-"))
+                                .unwrap_or(false)
+                            {
+                                let _ = fs::remove_dir(old_parent);
+                            }
+                        }
+                        *item_path = dest.to_string_lossy().to_string();
+                        changed = true;
+                    }
+                    Err(_) => {
+                        if let Some(slot_dir) = created_slot {
+                            let _ = fs::remove_dir(&slot_dir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    changed
+}
+
+pub fn sync_fence_vault_dirs(app: &AppHandle) -> Result<crate::rules::AppConfig, String> {
+    let lock = VAULT_SYNC_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().map_err(|_| "获取收纳仓同步锁失败".to_string())?;
+    let mut cfg = crate::rules::load_config(app);
+    let vault = vault_root(app);
+    if sync_fences_vault_dirs_with_root(&mut cfg, &vault) {
+        crate::rules::save_config(app, &cfg)?;
+        let _ = app.emit("config-updated", &cfg);
+    }
+    Ok(cfg)
+}
+
 #[cfg(windows)]
 fn set_path_hidden_attr(path: &Path, hidden: bool) -> bool {
     use windows::core::PCWSTR;
@@ -869,7 +1208,11 @@ fn stash_desktop_file_with_dirs(
 
 /// Move a file/folder from the user's Desktop into the app's vault so it is hidden from native Desktop.
 /// Non-desktop files (or Public Desktop files lacking write permission) are returned unchanged.
-pub fn stash_desktop_file(app: &AppHandle, raw_path: &str) -> Result<String, String> {
+pub fn stash_desktop_file(
+    app: &AppHandle,
+    raw_path: &str,
+    fence_folder: Option<&str>,
+) -> Result<String, String> {
     let Some(user_desktop) = dirs::desktop_dir() else {
         let src = PathBuf::from(raw_path);
         if !src.exists() {
@@ -877,7 +1220,8 @@ pub fn stash_desktop_file(app: &AppHandle, raw_path: &str) -> Result<String, Str
         }
         return Ok(raw_path.to_string());
     };
-    stash_desktop_file_with_dirs(raw_path, &user_desktop, &vault_root(app))
+    let target_vault = resolve_vault_target_dir(&vault_root(app), fence_folder);
+    stash_desktop_file_with_dirs(raw_path, &user_desktop, &target_vault)
 }
 
 /// Core testable restore logic operating on explicit desktop and vault directories.
@@ -938,7 +1282,11 @@ fn restore_to_desktop_with_dirs(
 
     if let Some(parent) = src.parent() {
         let parent_lower = parent.to_string_lossy().to_lowercase();
-        if parent_lower.starts_with(&vault_lower) && parent != vault_dir {
+        let is_slot_dir = parent
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("slot-"))
+            .unwrap_or(false);
+        if is_slot_dir && parent_lower.starts_with(&vault_lower) && parent != vault_dir {
             let _ = fs::remove_dir(parent);
         }
     }
@@ -1165,23 +1513,29 @@ pub fn restore_to_desktop(
     Ok(restored)
 }
 
-/// Core testable restore-all logic: restores flat files/folders in `vault_dir`
-/// as well as legacy/conflict items nested inside `slot-*` subdirectories.
+/// Core testable restore-all logic: restores flat files/folders in `vault_dir`,
+/// items inside per-fence vault folders, as well as legacy/conflict items nested inside `slot-*` subdirectories.
 fn restore_all_vault_files_with_dirs(
     user_desktop: &Path,
     vault_dir: &Path,
+    fence_folders: &[String],
 ) -> Result<usize, String> {
     let mut restored_count = 0usize;
+    let fence_folder_set: HashSet<String> = fence_folders
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let Ok(entries) = fs::read_dir(vault_dir) else {
         return Ok(0);
     };
     for entry in entries.flatten() {
         let entry_path = entry.path();
-        let is_slot_dir = entry_path.is_dir()
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("slot-");
+        let entry_name = entry.file_name().to_string_lossy().to_string();
+        let is_slot_dir = entry_path.is_dir() && entry_name.starts_with("slot-");
+        let is_fence_dir =
+            entry_path.is_dir() && fence_folder_set.contains(&entry_name.to_lowercase());
 
         if is_slot_dir {
             if let Ok(files) = fs::read_dir(&entry_path) {
@@ -1193,6 +1547,33 @@ fn restore_all_vault_files_with_dirs(
                 }
             }
             let _ = fs::remove_dir(&entry_path);
+        } else if is_fence_dir {
+            if let Ok(children) = fs::read_dir(&entry_path) {
+                for child in children.flatten() {
+                    let child_path = child.path();
+                    let child_is_slot = child_path.is_dir()
+                        && child.file_name().to_string_lossy().starts_with("slot-");
+                    if child_is_slot {
+                        if let Ok(slot_files) = fs::read_dir(&child_path) {
+                            for slot_entry in slot_files.flatten() {
+                                let file_str = slot_entry.path().to_string_lossy().to_string();
+                                if restore_to_desktop_with_dirs(&file_str, user_desktop, vault_dir)
+                                    .is_ok()
+                                {
+                                    restored_count += 1;
+                                }
+                            }
+                        }
+                        let _ = fs::remove_dir(&child_path);
+                    } else {
+                        let file_str = child_path.to_string_lossy().to_string();
+                        if restore_to_desktop_with_dirs(&file_str, user_desktop, vault_dir).is_ok()
+                        {
+                            restored_count += 1;
+                        }
+                    }
+                }
+            }
         } else {
             let file_str = entry_path.to_string_lossy().to_string();
             if restore_to_desktop_with_dirs(&file_str, user_desktop, vault_dir).is_ok() {
@@ -1206,7 +1587,13 @@ fn restore_all_vault_files_with_dirs(
 /// Restore EVERY file/folder currently sitting in the vault back to the user's Desktop.
 pub fn restore_all_vault_files(app: &AppHandle) -> Result<usize, String> {
     let user_desktop = dirs::desktop_dir().ok_or_else(|| "无法获取用户桌面路径".to_string())?;
-    restore_all_vault_files_with_dirs(&user_desktop, &vault_root(app))
+    let cfg = crate::rules::load_config(app);
+    let fence_folders: Vec<String> = cfg
+        .fences
+        .iter()
+        .filter_map(|f| f.vault_folder.clone())
+        .collect();
+    restore_all_vault_files_with_dirs(&user_desktop, &vault_root(app), &fence_folders)
 }
 
 /// Move a file or folder to the Windows Recycle Bin (safe delete).
@@ -1534,9 +1921,59 @@ pub fn move_item_to_desktop(
     Ok(moved)
 }
 
-pub fn move_item_to_vault(app: &AppHandle, raw_path: &str) -> Result<String, String> {
+pub fn move_item_to_vault(
+    app: &AppHandle,
+    raw_path: &str,
+    fence_folder: Option<&str>,
+) -> Result<String, String> {
     let vault = vault_root(app);
-    move_item_to_folder_inner(raw_path, &vault.to_string_lossy(), Some(app))
+    let target = resolve_vault_target_dir(&vault, fence_folder);
+    let src = PathBuf::from(raw_path);
+    if let Some(parent) = src.parent() {
+        if parent
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&target.to_string_lossy())
+        {
+            return Ok(raw_path.to_string());
+        }
+    }
+    let old_parent = src.parent().map(|p| p.to_path_buf());
+    let moved = move_item_to_folder_inner(raw_path, &target.to_string_lossy(), Some(app))?;
+    if let Some(parent) = old_parent {
+        let vault_lower = vault.to_string_lossy().to_lowercase();
+        let parent_lower = parent.to_string_lossy().to_lowercase();
+        let is_slot_dir = parent
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("slot-"))
+            .unwrap_or(false);
+        if is_slot_dir && parent_lower.starts_with(&vault_lower) && parent != vault {
+            let _ = fs::remove_dir(&parent);
+        }
+    }
+    Ok(moved)
+}
+
+/// Move an item between per-fence vault folders ONLY if it already resides inside `vault/`.
+/// Non-vault items (e.g. Public Desktop shortcuts or locked desktop files) are returned unchanged.
+pub fn move_vault_item_to_fence(
+    app: &AppHandle,
+    raw_path: &str,
+    fence_folder: Option<&str>,
+) -> Result<String, String> {
+    let vault = vault_root(app);
+    let vault_prefix = format!(
+        "{}{}",
+        vault
+            .to_string_lossy()
+            .trim_end_matches(&['\\', '/'][..])
+            .to_lowercase(),
+        std::path::MAIN_SEPARATOR
+    );
+    let src_lower = raw_path.to_lowercase();
+    if !src_lower.starts_with(&vault_prefix) {
+        return Ok(raw_path.to_string());
+    }
+    move_item_to_vault(app, raw_path, fence_folder)
 }
 
 #[cfg(windows)]
@@ -1773,6 +2210,7 @@ fn copy_item_to_folder_inner(
 pub fn paste_files_from_clipboard(
     app: &AppHandle,
     target_dir: Option<&str>,
+    fence_folder: Option<&str>,
 ) -> Result<(Vec<String>, bool, Vec<String>), String> {
     let (sources, is_cut) = read_clipboard_drop_files()?;
     if sources.is_empty() {
@@ -1781,7 +2219,9 @@ pub fn paste_files_from_clipboard(
 
     let dest_folder = match target_dir {
         Some(dir) if !dir.trim().is_empty() => dir.to_string(),
-        _ => vault_root(app).to_string_lossy().to_string(),
+        _ => resolve_vault_target_dir(&vault_root(app), fence_folder)
+            .to_string_lossy()
+            .to_string(),
     };
 
     let mut pasted_paths = Vec::new();
@@ -1823,10 +2263,11 @@ pub fn create_new_entry(
     target_dir: Option<&str>,
     is_dir: bool,
     base_name: &str,
+    fence_folder: Option<&str>,
 ) -> Result<String, String> {
     let dir = match target_dir {
         Some(d) if !d.trim().is_empty() => PathBuf::from(d),
-        _ => vault_root(app),
+        _ => resolve_vault_target_dir(&vault_root(app), fence_folder),
     };
     create_new_entry_in_dir(&dir, is_dir, base_name)
 }
@@ -2007,7 +2448,7 @@ mod tests {
         assert_eq!(PathBuf::from(&stashed_dir), vault.join("MyProject"));
 
         // 4. restore_all restores flat file, conflict file, and flat folder intact (without unpacking folder!)
-        let count = restore_all_vault_files_with_dirs(&desktop, &vault).unwrap();
+        let count = restore_all_vault_files_with_dirs(&desktop, &vault, &[]).unwrap();
         assert_eq!(count, 3);
         assert!(desktop.join("MyProject").join("readme.md").exists());
         assert!(desktop.join("report.txt").exists());
@@ -2100,6 +2541,130 @@ mod tests {
         let f_new2 = create_new_entry_in_dir(&dst_dir, false, "新建文本文档.txt").unwrap();
         assert_eq!(PathBuf::from(&f_new1), dst_dir.join("新建文本文档.txt"));
         assert_eq!(PathBuf::from(&f_new2), dst_dir.join("新建文本文档 (1).txt"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_per_fence_vault_folders_sync_rename_and_restore() {
+        let base = std::env::temp_dir().join(format!(
+            "desktop_fences_per_fence_vault_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let desktop = base.join("desktop");
+        let vault = base.join("vault");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+
+        // Legacy flat file in vault root + legacy slot file
+        let legacy_file = vault.join("notes.txt");
+        fs::write(&legacy_file, b"hello").unwrap();
+        let legacy_slot = vault.join("slot-123");
+        fs::create_dir_all(&legacy_slot).unwrap();
+        let legacy_slot_file = legacy_slot.join("dup.txt");
+        fs::write(&legacy_slot_file, b"world").unwrap();
+
+        let mut cfg = crate::rules::AppConfig::default();
+        cfg.fences = vec![
+            crate::rules::Fence {
+                id: "fence-1".to_string(),
+                x: 0.0,
+                y: 0.0,
+                width: 300.0,
+                height: 240.0,
+                collapsed: false,
+                color: String::new(),
+                tabs: vec![crate::rules::FenceTab {
+                    id: "tab-1".to_string(),
+                    title: "文件".to_string(),
+                    mapped_path: None,
+                    item_paths: vec![
+                        legacy_file.to_string_lossy().to_string(),
+                        legacy_slot_file.to_string_lossy().to_string(),
+                    ],
+                }],
+                active_tab_id: "tab-1".to_string(),
+                view_mode: "grid".to_string(),
+                locked: false,
+                icon_size: None,
+                theme: None,
+                sort_by: None,
+                sort_order: None,
+                sort_dirs_first: None,
+                auto_sort: false,
+                hidden: false,
+                vault_folder: None,
+            },
+            crate::rules::Fence {
+                id: "fence-2".to_string(),
+                x: 320.0,
+                y: 0.0,
+                width: 300.0,
+                height: 240.0,
+                collapsed: false,
+                color: String::new(),
+                tabs: vec![crate::rules::FenceTab {
+                    id: "tab-2".to_string(),
+                    title: "文件".to_string(),
+                    mapped_path: None,
+                    item_paths: vec![],
+                }],
+                active_tab_id: "tab-2".to_string(),
+                view_mode: "grid".to_string(),
+                locked: false,
+                icon_size: None,
+                theme: None,
+                sort_by: None,
+                sort_order: None,
+                sort_dirs_first: None,
+                auto_sort: false,
+                hidden: false,
+                vault_folder: None,
+            },
+        ];
+
+        // 1. Sync creates distinct folders ("文件" and "文件 (2)") and migrates legacy items
+        let changed = sync_fences_vault_dirs_with_root(&mut cfg, &vault);
+        assert!(changed);
+        assert_eq!(cfg.fences[0].vault_folder.as_deref(), Some("文件"));
+        assert_eq!(cfg.fences[1].vault_folder.as_deref(), Some("文件 (2)"));
+        assert!(vault.join("文件").join("notes.txt").exists());
+        assert!(vault.join("文件").join("dup.txt").exists());
+        assert!(!legacy_slot.exists(), "Empty legacy slot-* dir should be removed");
+
+        // 2. Rename fence folder cleanly
+        let renamed = rename_fence_vault_dir_with_root(
+            &vault,
+            "文件",
+            "工作/资料*",
+            &["文件 (2)".to_string()],
+        )
+        .unwrap();
+        assert_eq!(renamed.0, "工作_资料_");
+        assert!(vault.join("工作_资料_").join("notes.txt").exists());
+
+        // 3. Restoring a single file does NOT delete the fence's own vault folder
+        let notes_in_fence = vault.join("工作_资料_").join("notes.txt");
+        let restored =
+            restore_to_desktop_with_dirs(&notes_in_fence.to_string_lossy(), &desktop, &vault)
+                .unwrap();
+        assert!(Path::new(&restored).exists());
+        assert!(vault.join("工作_资料_").exists());
+
+        // 4. restore_all_vault_files_with_dirs unpacks known fence folders without moving the fence folder itself
+        let count = restore_all_vault_files_with_dirs(
+            &desktop,
+            &vault,
+            &["工作_资料_".to_string(), "文件 (2)".to_string()],
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert!(desktop.join("dup.txt").exists());
+        assert!(!desktop.join("工作_资料_").exists());
+        assert!(vault.join("工作_资料_").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

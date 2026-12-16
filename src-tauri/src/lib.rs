@@ -77,8 +77,12 @@ fn open_item(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn stash_desktop_file(app: AppHandle, path: String) -> Result<String, String> {
-    fs_ops::stash_desktop_file(&app, &path)
+fn stash_desktop_file(
+    app: AppHandle,
+    path: String,
+    fence_folder: Option<String>,
+) -> Result<String, String> {
+    fs_ops::stash_desktop_file(&app, &path, fence_folder.as_deref())
 }
 
 #[tauri::command]
@@ -148,10 +152,29 @@ async fn move_item_to_desktop(
 }
 
 #[tauri::command]
-async fn move_item_to_vault(app: AppHandle, path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || fs_ops::move_item_to_vault(&app, &path))
-        .await
-        .map_err(|e| e.to_string())?
+async fn move_item_to_vault(
+    app: AppHandle,
+    path: String,
+    fence_folder: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fs_ops::move_item_to_vault(&app, &path, fence_folder.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn move_vault_item_to_fence(
+    app: AppHandle,
+    path: String,
+    fence_folder: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fs_ops::move_vault_item_to_fence(&app, &path, fence_folder.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -163,9 +186,10 @@ fn copy_paths_to_clipboard(paths: Vec<String>, cut: Option<bool>) -> Result<(), 
 async fn paste_files_from_clipboard(
     app: AppHandle,
     target_dir: Option<String>,
+    fence_folder: Option<String>,
 ) -> Result<(Vec<String>, bool, Vec<String>), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        fs_ops::paste_files_from_clipboard(&app, target_dir.as_deref())
+        fs_ops::paste_files_from_clipboard(&app, target_dir.as_deref(), fence_folder.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -177,8 +201,15 @@ fn create_new_entry(
     target_dir: Option<String>,
     is_dir: bool,
     base_name: String,
+    fence_folder: Option<String>,
 ) -> Result<String, String> {
-    fs_ops::create_new_entry(&app, target_dir.as_deref(), is_dir, &base_name)
+    fs_ops::create_new_entry(
+        &app,
+        target_dir.as_deref(),
+        is_dir,
+        &base_name,
+        fence_folder.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -192,6 +223,46 @@ fn open_vault_dir(app: AppHandle) -> Result<String, String> {
     let vault_str = vault.to_string_lossy().to_string();
     fs_ops::open_shell_item(&vault_str)?;
     Ok(vault_str)
+}
+
+#[tauri::command]
+fn ensure_fence_vault_dir(
+    app: AppHandle,
+    fence_id: String,
+    fence_title: String,
+    existing_folder: Option<String>,
+) -> Result<String, String> {
+    fs_ops::ensure_fence_vault_dir(&app, &fence_id, &fence_title, existing_folder.as_deref())
+}
+
+#[tauri::command]
+fn open_fence_vault_dir(
+    app: AppHandle,
+    fence_id: String,
+    fence_title: String,
+    existing_folder: Option<String>,
+) -> Result<(String, String), String> {
+    fs_ops::open_fence_vault_dir(&app, &fence_id, &fence_title, existing_folder.as_deref())
+}
+
+#[tauri::command]
+fn rename_fence_vault_dir(
+    app: AppHandle,
+    fence_id: String,
+    old_folder: String,
+    new_title: String,
+) -> Option<(String, String, String)> {
+    fs_ops::rename_fence_vault_dir(&app, &fence_id, &old_folder, &new_title)
+}
+
+#[tauri::command]
+fn remove_empty_fence_vault_dir(app: AppHandle, folder_name: String) {
+    fs_ops::remove_empty_fence_vault_dir(&app, &folder_name);
+}
+
+#[tauri::command]
+fn sync_fence_vault_dirs(app: AppHandle) -> Result<rules::AppConfig, String> {
+    fs_ops::sync_fence_vault_dirs(&app)
 }
 
 #[tauri::command]
@@ -666,11 +737,17 @@ pub fn run() {
             move_item_to_folder,
             move_item_to_desktop,
             move_item_to_vault,
+            move_vault_item_to_fence,
             copy_paths_to_clipboard,
             paste_files_from_clipboard,
             create_new_entry,
             rename_item,
             open_vault_dir,
+            ensure_fence_vault_dir,
+            open_fence_vault_dir,
+            rename_fence_vault_dir,
+            remove_empty_fence_vault_dir,
+            sync_fence_vault_dirs,
             reveal_in_explorer,
             path_exists,
             show_native_context_menu,
