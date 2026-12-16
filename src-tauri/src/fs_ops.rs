@@ -631,6 +631,11 @@ pub fn set_windows_auto_start(enabled: bool) -> Result<(), String> {
         let value_name = "DesktopFencesDemo";
 
         if enabled {
+            if cfg!(debug_assertions) {
+                return Err(
+                    "开发调试模式（Debug）不支持开启开机自启，请使用正式打包版本".to_string(),
+                );
+            }
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let exe_val = format!("\"{}\"", exe.to_string_lossy());
             let status = std::process::Command::new("reg.exe")
