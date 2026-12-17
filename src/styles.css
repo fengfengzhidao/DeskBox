@@ -150,6 +150,40 @@ body.settings-mode #root {
   background: rgba(56, 189, 248, 0.22);
 }
 
+.fence-tab {
+  position: relative;
+}
+
+.fence-tab.tab-dragging {
+  opacity: 0.42;
+}
+
+.fence-tab.tab-drop-before::before,
+.fence-tab.tab-drop-after::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.85);
+  pointer-events: none;
+}
+
+.fence-tab.tab-drop-before::before {
+  left: -3px;
+}
+
+.fence-tab.tab-drop-after::after {
+  right: -3px;
+}
+
+.fence-header.tab-merge-target {
+  box-shadow: inset 0 0 0 1.5px rgba(56, 189, 248, 0.8);
+  background: rgba(56, 189, 248, 0.14);
+}
+
 .fence-tab-title {
   max-width: 100px;
   overflow: hidden;
@@ -493,6 +527,50 @@ body.settings-mode #root {
 .footer-icon-btn:hover {
   color: rgba(255, 255, 255, 0.9);
   background: rgba(255, 255, 255, 0.08);
+}
+
+.tab-drag-ghost {
+  position: fixed;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(96, 165, 250, 0.72);
+  color: #f8fafc;
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+  z-index: 1250;
+  white-space: nowrap;
+}
+
+.tab-drag-ghost.tab-drag-ghost-detach {
+  border-color: rgba(52, 211, 153, 0.85);
+  box-shadow: 0 12px 26px rgba(16, 185, 129, 0.28);
+}
+
+.tab-drag-ghost-title {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tab-drag-ghost-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+
+.tab-drag-ghost-badge.merge {
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
 }
 
 .drag-ghost {
@@ -2124,6 +2202,27 @@ body.settings-mode #root {
 
 .app-theme-light .theme-picker-title {
   color: #475569;
+}
+
+.app-theme-light .tab-drag-ghost {
+  background: rgba(255, 255, 255, 0.95);
+  border-color: rgba(37, 99, 235, 0.55);
+  color: #0f172a;
+  box-shadow: 0 12px 24px rgba(15, 23, 42, 0.16);
+}
+
+.app-theme-light .tab-drag-ghost.tab-drag-ghost-detach {
+  border-color: rgba(5, 150, 105, 0.7);
+}
+
+.app-theme-light .tab-drag-ghost-badge {
+  background: rgba(16, 185, 129, 0.15);
+  color: #047857;
+}
+
+.app-theme-light .tab-drag-ghost-badge.merge {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
 }
 
 .app-theme-light .drag-ghost {
@@ -4975,6 +5074,18 @@ body.settings-light .index-root-path {
   background: rgba(15, 23, 42, 0.1);
 }
 
+.quicklook-btn.copied {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.16);
+}
+
+.quicklook-light .quicklook-btn.copied {
+  color: #059669;
+  border-color: rgba(5, 150, 105, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+}
+
 .quicklook-btn.close:hover {
   background: rgba(239, 68, 68, 0.85);
   color: #fff;
@@ -5036,14 +5147,84 @@ body.settings-light .index-root-path {
   opacity: 1;
 }
 
+.quicklook-standalone-shell {
+  width: 100vw;
+  height: 100vh;
+  padding: 0;
+  display: flex;
+  align-items: stretch;
+  justify-content: stretch;
+  background: transparent;
+}
+
+.quicklook-dialog-standalone {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  border-radius: 0 !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
 .quicklook-image-stage {
   width: 100%;
   height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: auto;
+  overflow: hidden;
   padding: 16px;
+  user-select: none;
+}
+
+.quicklook-image-stage.is-pannable {
+  cursor: grab;
+}
+
+.quicklook-image-stage.is-panning {
+  cursor: grabbing;
+}
+
+.quicklook-image-stage::-webkit-scrollbar,
+.quicklook-code::-webkit-scrollbar,
+.quicklook-dir-stage::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.quicklook-image-stage::-webkit-scrollbar-track,
+.quicklook-code::-webkit-scrollbar-track,
+.quicklook-dir-stage::-webkit-scrollbar-track,
+.quicklook-image-stage::-webkit-scrollbar-corner,
+.quicklook-code::-webkit-scrollbar-corner,
+.quicklook-dir-stage::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.quicklook-image-stage::-webkit-scrollbar-thumb,
+.quicklook-code::-webkit-scrollbar-thumb,
+.quicklook-dir-stage::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+}
+
+.quicklook-image-stage::-webkit-scrollbar-thumb:hover,
+.quicklook-code::-webkit-scrollbar-thumb:hover,
+.quicklook-dir-stage::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.38);
+}
+
+.quicklook-light .quicklook-image-stage::-webkit-scrollbar-thumb,
+.quicklook-light .quicklook-code::-webkit-scrollbar-thumb,
+.quicklook-light .quicklook-dir-stage::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.2);
+}
+
+.quicklook-light .quicklook-image-stage::-webkit-scrollbar-thumb:hover,
+.quicklook-light .quicklook-code::-webkit-scrollbar-thumb:hover,
+.quicklook-light .quicklook-dir-stage::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.36);
 }
 
 .quicklook-image-stage img {

@@ -2,9 +2,10 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for desktop overlay and main settings windows",
-  "windows": ["main", "settings"],
+  "windows": ["main", "settings", "quicklook"],
   "permissions": [
     "core:default",
+    "core:window:allow-start-dragging",
     "dialog:default"
   ]
 }

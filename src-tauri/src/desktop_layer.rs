@@ -39,6 +39,7 @@ pub struct HitTestState {
     pub click_through_enabled: Arc<Mutex<bool>>,
     pub always_on_bottom: Arc<Mutex<bool>>,
     pub native_drag_active: Arc<AtomicBool>,
+    pub elevated_modal: Arc<AtomicBool>,
 }
 
 static DOUBLE_CLICK_HIDE_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -60,9 +61,10 @@ mod win32_impl {
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-        GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV,
-        HWND_BOTTOM, HWND_TOP, MONITORINFOF_PRIMARY, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
+        GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT,
+        GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP,
+        HWND_TOPMOST, MONITORINFOF_PRIMARY, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOOLWINDOW,
     };
@@ -307,6 +309,52 @@ mod win32_impl {
             window_scale: scale,
             monitors,
         })
+    }
+
+    pub fn set_window_elevated(window: &WebviewWindow, elevated: bool, always_on_bottom: bool) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            if elevated {
+                // Temporarily detach from desktop owner so HWND_TOPMOST rises above all app windows
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetForegroundWindow(hwnd);
+            } else {
+                // Drop topmost and restore desktop-layer binding cleanly
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                bind_owner_to_desktop(hwnd);
+                if always_on_bottom {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_BOTTOM,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
     }
 
     pub fn set_window_bottom(window: &WebviewWindow, bottom: bool) {
@@ -699,6 +747,8 @@ pub fn init_desktop_layer(
     #[cfg(windows)]
     let bottom_flag = Arc::clone(&state.always_on_bottom);
     #[cfg(windows)]
+    let elevated_modal = Arc::clone(&state.elevated_modal);
+    #[cfg(windows)]
     let app_handle_for_loop = app.clone();
 
     std::thread::spawn(move || {
@@ -743,7 +793,7 @@ pub fn init_desktop_layer(
                         let _ = app_clone.emit("overlay-bounds-changed", &bounds);
                     });
                 }
-                if is_bottom {
+                if is_bottom && !elevated_modal.load(Ordering::Acquire) {
                     let action =
                         win32_impl::check_bottom_z_order(&window, &mut last_fg, z_tick % 10 == 0);
                     if action != win32_impl::ZOrderAction::None
@@ -813,6 +863,35 @@ pub fn set_native_icons_visible(visible: bool) -> Result<(), String> {
     {
         let _ = visible;
         Ok(())
+    }
+}
+
+pub fn set_overlay_elevated(app: &AppHandle, state: &HitTestState, elevated: bool) {
+    let prev = state.elevated_modal.swap(elevated, Ordering::AcqRel);
+    if prev == elevated {
+        return;
+    }
+    let bottom = *state
+        .always_on_bottom
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(window) = app.get_webview_window("main") {
+        let win_clone = window.clone();
+        let _ = app.run_on_main_thread(move || {
+            #[cfg(windows)]
+            {
+                let _ = win_clone.set_always_on_bottom(if elevated { false } else { bottom });
+                win32_impl::set_window_elevated(&win_clone, elevated, bottom);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = win_clone.set_always_on_bottom(if elevated { false } else { bottom });
+                let _ = win_clone.set_always_on_top(elevated);
+                if elevated {
+                    let _ = win_clone.set_focus();
+                }
+            }
+        });
     }
 }
 

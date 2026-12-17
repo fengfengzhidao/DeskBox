@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -35,6 +37,8 @@ interface QuickLookModalProps {
   monitors?: MonitorBounds[];
   originX?: number;
   originY?: number;
+  /** Rendered inside the dedicated always-on-top quicklook window */
+  standaloneWindow?: boolean;
 }
 
 function formatSize(bytes: number): string {
@@ -64,12 +68,15 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   onClose,
   systemTheme,
   overlayStyle,
+  standaloneWindow = false,
 }) => {
   const current = items[currentIndex] ?? null;
   const [data, setData] = useState<FilePreviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
   const [videoError, setVideoError] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -82,6 +89,8 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
     setLoading(true);
     setError(null);
     setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setIsPanning(false);
     setVideoError(false);
 
     invoke<FilePreviewData>("read_file_preview", { path: current.path })
@@ -115,12 +124,27 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
 
   const handleCopyPath = useCallback(async () => {
     if (!current) return;
+    let ok = false;
     try {
       await navigator.clipboard.writeText(current.path);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
+      ok = true;
     } catch {
-      // ignore
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = current.path;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
     }
   }, [current]);
 
@@ -173,19 +197,30 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
 
   return (
     <div
-      className={`quicklook-backdrop ${isLight ? "quicklook-light" : ""}`}
-      style={overlayStyle}
+      className={`${
+        standaloneWindow ? "quicklook-standalone-shell" : "quicklook-backdrop"
+      } ${isLight ? "quicklook-light" : ""}`}
+      style={standaloneWindow ? undefined : overlayStyle}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) {
+        if (!standaloneWindow && e.target === e.currentTarget) {
           onClose();
         }
       }}
     >
       <div
-        className="quicklook-dialog"
+        className={`quicklook-dialog ${
+          standaloneWindow ? "quicklook-dialog-standalone" : ""
+        }`}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <div className="quicklook-header">
+        <div
+          className="quicklook-header"
+          onMouseDown={(e) => {
+            if (!standaloneWindow || e.button !== 0) return;
+            if ((e.target as HTMLElement).closest("button")) return;
+            getCurrentWindow().startDragging().catch(console.error);
+          }}
+        >
           <div className="quicklook-title-wrap">
             <div className="quicklook-title" title={current.path}>
               {data?.name ?? current.name}
@@ -213,21 +248,30 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                 <button
                   className="quicklook-btn"
                   title="缩小"
-                  onClick={() => setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}
+                  onClick={() =>
+                    setZoom((z) => {
+                      const next = Math.max(0.25, +(z - 0.25).toFixed(2));
+                      if (next <= 1) setPan({ x: 0, y: 0 });
+                      return next;
+                    })
+                  }
                 >
                   <ZoomOut size={15} />
                 </button>
                 <button
                   className="quicklook-btn"
                   title="重置缩放"
-                  onClick={() => setZoom((z) => (z === 1 ? 1.5 : 1))}
+                  onClick={() => {
+                    setZoom((z) => (z === 1 ? 1.5 : 1));
+                    setPan({ x: 0, y: 0 });
+                  }}
                 >
                   {zoom === 1 ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
                 </button>
                 <button
                   className="quicklook-btn"
                   title="放大"
-                  onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}
+                  onClick={() => setZoom((z) => Math.min(6, +(z + 0.25).toFixed(2)))}
                 >
                   <ZoomIn size={15} />
                 </button>
@@ -249,11 +293,18 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
               <FolderOpen size={15} />
             </button>
             <button
-              className="quicklook-btn"
+              className={`quicklook-btn ${copied ? "copied" : ""}`}
               title={copied ? "已复制路径" : "复制路径"}
               onClick={handleCopyPath}
             >
-              <Copy size={15} />
+              {copied ? (
+                <>
+                  <Check size={15} />
+                  <span>已复制</span>
+                </>
+              ) : (
+                <Copy size={15} />
+              )}
             </button>
             <button
               className="quicklook-btn close"
@@ -293,17 +344,58 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
             <div className="quicklook-state error">{error || "无法预览此文件"}</div>
           ) : data.kind === "image" ? (
             <div
-              className="quicklook-image-stage"
+              className={`quicklook-image-stage ${
+                zoom > 1 ? "is-pannable" : ""
+              } ${isPanning ? "is-panning" : ""}`}
               onWheel={(e) => {
                 e.preventDefault();
-                const delta = e.deltaY < 0 ? 0.15 : -0.15;
-                setZoom((z) => Math.min(4, Math.max(0.25, +(z + delta).toFixed(2))));
+                const delta = e.deltaY < 0 ? 0.2 : -0.2;
+                setZoom((z) => {
+                  const next = Math.min(6, Math.max(0.25, +(z + delta).toFixed(2)));
+                  if (next <= 1) setPan({ x: 0, y: 0 });
+                  return next;
+                });
+              }}
+              onMouseDown={(e) => {
+                if (e.button !== 0 || zoom <= 1) return;
+                e.preventDefault();
+                const startX = e.clientX;
+                const startY = e.clientY;
+                const originX = pan.x;
+                const originY = pan.y;
+                setIsPanning(true);
+
+                const onMove = (ev: MouseEvent) => {
+                  setPan({
+                    x: originX + (ev.clientX - startX),
+                    y: originY + (ev.clientY - startY),
+                  });
+                };
+                const onUp = () => {
+                  setIsPanning(false);
+                  window.removeEventListener("mousemove", onMove);
+                  window.removeEventListener("mouseup", onUp);
+                };
+                window.addEventListener("mousemove", onMove);
+                window.addEventListener("mouseup", onUp);
+              }}
+              onDoubleClick={() => {
+                if (zoom > 1) {
+                  setZoom(1);
+                  setPan({ x: 0, y: 0 });
+                } else {
+                  setZoom(2);
+                  setPan({ x: 0, y: 0 });
+                }
               }}
             >
               <img
                 src={assetUrl}
                 alt={data.name}
-                style={{ transform: `scale(${zoom})` }}
+                style={{
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                  transition: isPanning ? "none" : undefined,
+                }}
                 draggable={false}
               />
             </div>

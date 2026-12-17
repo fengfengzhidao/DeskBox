@@ -108,6 +108,17 @@ interface FenceCardProps {
     tabId: string,
     fromFolder?: boolean
   ) => void;
+  draggingTabId?: string | null;
+  tabDropTarget?: {
+    fenceId: string;
+    tabId: string | null;
+    insertAfter: boolean;
+  } | null;
+  onStartTabDrag?: (
+    e: React.MouseEvent,
+    fenceId: string,
+    tab: FenceTab
+  ) => void;
   onContextMenuItem: (
     x: number,
     y: number,
@@ -161,6 +172,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   onRenameItem,
   onOpenItem,
   onStartPointerDrag,
+  draggingTabId = null,
+  tabDropTarget = null,
+  onStartTabDrag,
   onContextMenuItem,
   onOpenFenceMenu,
   onOpenTabMenu,
@@ -1092,7 +1106,11 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     >
       {/* Top Header */}
       <div
-        className={`fence-header ${locked ? "locked" : ""}`}
+        className={`fence-header ${locked ? "locked" : ""} ${
+          tabDropTarget?.fenceId === fence.id && !tabDropTarget.tabId
+            ? "tab-merge-target"
+            : ""
+        }`}
         onMouseDown={handleHeaderMouseDown}
         onDoubleClick={handleHeaderDoubleClick}
       >
@@ -1124,10 +1142,26 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                   key={tab.id}
                   className={`fence-tab ${isActive ? "active" : ""} ${
                     hoverTargetTabId === tab.id ? "tab-drag-over" : ""
+                  } ${draggingTabId === tab.id ? "tab-dragging" : ""} ${
+                    tabDropTarget?.fenceId === fence.id &&
+                    tabDropTarget.tabId === tab.id
+                      ? tabDropTarget.insertAfter
+                        ? "tab-drop-after"
+                        : "tab-drop-before"
+                      : ""
                   }`}
                   data-drop-tab-id={tab.id}
                   data-drop-fence-id={fence.id}
                   data-drop-tab-folder-path={tab.mapped_path ?? undefined}
+                  onMouseDown={(e) => {
+                    if (e.button !== 0 || editingTabId === tab.id) return;
+                    if (
+                      (e.target as HTMLElement).closest(".tab-close-btn, input")
+                    ) {
+                      return;
+                    }
+                    onStartTabDrag?.(e, fence.id, tab);
+                  }}
                   onClick={() => {
                     if (isActive && isBrowsingSubfolder) {
                       handleNavigateCrumb(-1);
@@ -1146,7 +1180,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                     onOpenTabMenu(e.clientX, e.clientY, fence.id, tab);
                   }}
                   title={
-                    tab.mapped_path ? `映射目录: ${tab.mapped_path}` : "双击重命名标签"
+                    tab.mapped_path
+                      ? `映射目录: ${tab.mapped_path}（拖拽可重排/合并/拆分）`
+                      : "双击重命名 · 拖拽可重排/合并/拆分"
                   }
                 >
                   {tab.mapped_path && (

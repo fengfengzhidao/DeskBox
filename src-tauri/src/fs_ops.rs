@@ -834,30 +834,47 @@ fn ensure_fence_vault_dir_with_root(
     Ok(allocated)
 }
 
+fn collect_used_vault_folders(
+    cfg: &crate::rules::AppConfig,
+    exclude_id: Option<&str>,
+) -> Vec<String> {
+    let mut used = Vec::new();
+    for f in &cfg.fences {
+        if exclude_id != Some(f.id.as_str()) {
+            if let Some(vf) = &f.vault_folder {
+                used.push(vf.clone());
+            }
+        }
+        for t in &f.tabs {
+            if exclude_id != Some(t.id.as_str()) {
+                if let Some(vf) = &t.vault_folder {
+                    used.push(vf.clone());
+                }
+            }
+        }
+    }
+    used
+}
+
 pub fn ensure_fence_vault_dir(
     app: &AppHandle,
-    fence_id: &str,
-    fence_title: &str,
+    owner_id: &str,
+    title: &str,
     existing_folder: Option<&str>,
 ) -> Result<String, String> {
     let vault = vault_root(app);
     let cfg = crate::rules::load_config(app);
-    let used: Vec<String> = cfg
-        .fences
-        .iter()
-        .filter(|f| f.id != fence_id)
-        .filter_map(|f| f.vault_folder.clone())
-        .collect();
-    ensure_fence_vault_dir_with_root(&vault, fence_id, fence_title, existing_folder, &used)
+    let used = collect_used_vault_folders(&cfg, Some(owner_id));
+    ensure_fence_vault_dir_with_root(&vault, owner_id, title, existing_folder, &used)
 }
 
 pub fn open_fence_vault_dir(
     app: &AppHandle,
-    fence_id: &str,
-    fence_title: &str,
+    owner_id: &str,
+    title: &str,
     existing_folder: Option<&str>,
 ) -> Result<(String, String), String> {
-    let folder_name = ensure_fence_vault_dir(app, fence_id, fence_title, existing_folder)?;
+    let folder_name = ensure_fence_vault_dir(app, owner_id, title, existing_folder)?;
     let full_path = vault_root(app).join(&folder_name);
     let full_str = full_path.to_string_lossy().to_string();
     open_shell_item(&full_str)?;
@@ -901,18 +918,13 @@ fn rename_fence_vault_dir_with_root(
 
 pub fn rename_fence_vault_dir(
     app: &AppHandle,
-    fence_id: &str,
+    owner_id: &str,
     old_folder: &str,
     new_title: &str,
 ) -> Option<(String, String, String)> {
     let vault = vault_root(app);
     let cfg = crate::rules::load_config(app);
-    let used: Vec<String> = cfg
-        .fences
-        .iter()
-        .filter(|f| f.id != fence_id)
-        .filter_map(|f| f.vault_folder.clone())
-        .collect();
+    let used = collect_used_vault_folders(&cfg, Some(owner_id));
     rename_fence_vault_dir_with_root(&vault, old_folder, new_title, &used)
 }
 
@@ -937,7 +949,8 @@ fn sync_fences_vault_dirs_with_root(
     let mut used_lower: HashSet<String> = config
         .fences
         .iter()
-        .filter_map(|f| f.vault_folder.as_deref())
+        .flat_map(|f| f.tabs.iter())
+        .filter_map(|t| t.vault_folder.as_deref())
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
@@ -952,47 +965,63 @@ fn sync_fences_vault_dirs_with_root(
     );
 
     for fence in &mut config.fences {
-        let has_regular_tab = fence.tabs.iter().any(|t| t.mapped_path.is_none());
-        if !has_regular_tab {
-            continue;
-        }
+        let legacy_fence_folder = fence.vault_folder.clone();
+        let mut legacy_claimed = false;
+        let mut first_regular_folder: Option<String> = None;
 
-        let folder_name = match fence.vault_folder.as_deref() {
-            Some(existing) if is_valid_single_folder_name(existing) => {
-                let name = existing.trim().to_string();
-                let _ = fs::create_dir_all(vault_dir.join(&name));
-                name
-            }
-            _ => {
-                let title = fence
-                    .tabs
-                    .iter()
-                    .find(|t| t.mapped_path.is_none())
-                    .or_else(|| fence.tabs.first())
-                    .map(|t| t.title.as_str())
-                    .unwrap_or(&fence.id);
-                let desired = sanitize_vault_folder_name(title, &fence.id);
-                let allocated = allocate_unique_vault_folder_name(vault_dir, &desired, &used_lower);
-                let _ = fs::create_dir_all(vault_dir.join(&allocated));
-                used_lower.insert(allocated.to_lowercase());
-                fence.vault_folder = Some(allocated.clone());
-                changed = true;
-                allocated
-            }
-        };
-
-        let target_dir = vault_dir.join(&folder_name);
-        let target_lower = target_dir
-            .to_string_lossy()
-            .trim_end_matches(&['\\', '/'][..])
-            .to_lowercase();
-        let target_prefix = format!("{}{}", target_lower, std::path::MAIN_SEPARATOR);
-
-        // Migrate any existing vaulted items of this fence into its dedicated folder
         for tab in &mut fence.tabs {
             if tab.mapped_path.is_some() {
                 continue;
             }
+
+            let folder_name = match tab.vault_folder.as_deref() {
+                Some(existing) if is_valid_single_folder_name(existing) => {
+                    let name = existing.trim().to_string();
+                    let _ = fs::create_dir_all(vault_dir.join(&name));
+                    name
+                }
+                _ => {
+                    // Migrate first regular tab smoothly from legacy fence-level vault_folder (v1.8.3)
+                    let inherited = if !legacy_claimed {
+                        legacy_fence_folder
+                            .as_deref()
+                            .map(|s| s.trim())
+                            .filter(|s| {
+                                is_valid_single_folder_name(s)
+                                    && !used_lower.contains(&s.to_lowercase())
+                            })
+                            .map(|s| s.to_string())
+                    } else {
+                        None
+                    };
+
+                    let allocated = if let Some(inh) = inherited {
+                        legacy_claimed = true;
+                        inh
+                    } else {
+                        let desired = sanitize_vault_folder_name(&tab.title, &tab.id);
+                        allocate_unique_vault_folder_name(vault_dir, &desired, &used_lower)
+                    };
+                    let _ = fs::create_dir_all(vault_dir.join(&allocated));
+                    used_lower.insert(allocated.to_lowercase());
+                    tab.vault_folder = Some(allocated.clone());
+                    changed = true;
+                    allocated
+                }
+            };
+
+            if first_regular_folder.is_none() {
+                first_regular_folder = Some(folder_name.clone());
+            }
+
+            let target_dir = vault_dir.join(&folder_name);
+            let target_lower = target_dir
+                .to_string_lossy()
+                .trim_end_matches(&['\\', '/'][..])
+                .to_lowercase();
+            let target_prefix = format!("{}{}", target_lower, std::path::MAIN_SEPARATOR);
+
+            // Migrate any existing vaulted items of this tab into its dedicated folder
             for item_path in &mut tab.item_paths {
                 let src = PathBuf::from(&*item_path);
                 if !src.exists() {
@@ -1046,6 +1075,11 @@ fn sync_fences_vault_dirs_with_root(
                     }
                 }
             }
+        }
+
+        if fence.vault_folder != first_regular_folder {
+            fence.vault_folder = first_regular_folder;
+            changed = true;
         }
     }
 
@@ -1588,11 +1622,7 @@ fn restore_all_vault_files_with_dirs(
 pub fn restore_all_vault_files(app: &AppHandle) -> Result<usize, String> {
     let user_desktop = dirs::desktop_dir().ok_or_else(|| "无法获取用户桌面路径".to_string())?;
     let cfg = crate::rules::load_config(app);
-    let fence_folders: Vec<String> = cfg
-        .fences
-        .iter()
-        .filter_map(|f| f.vault_folder.clone())
-        .collect();
+    let fence_folders = collect_used_vault_folders(&cfg, None);
     restore_all_vault_files_with_dirs(&user_desktop, &vault_root(app), &fence_folders)
 }
 
@@ -2065,62 +2095,337 @@ pub fn copy_paths_to_clipboard(_paths: &[String], _cut: bool) -> Result<(), Stri
     Err("当前平台暂不支持文件剪贴板复制".to_string())
 }
 
+enum ClipboardPayload {
+    Files { sources: Vec<String>, is_cut: bool },
+    PngBytes(Vec<u8>),
+    Text(String),
+    Empty,
+}
+
+fn local_timestamp_stamp() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct WinSystemTime {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+        }
+        let mut st = WinSystemTime {
+            w_year: 0,
+            w_month: 0,
+            w_day_of_week: 0,
+            w_day: 0,
+            w_hour: 0,
+            w_minute: 0,
+            w_second: 0,
+            w_milliseconds: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        format!(
+            "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{}", secs)
+    }
+}
+
+fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    if max_val == 0 {
+        return 0;
+    }
+    let val = (pixel & mask) >> shift;
+    if max_val == 255 {
+        val as u8
+    } else {
+        ((val as u64 * 255) / (max_val as u64)) as u8
+    }
+}
+
+/// Convert a Windows CF_DIB / CF_DIBV5 byte slice (BITMAPINFOHEADER + pixel data) into PNG bytes.
+fn dib_bytes_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
+    if dib.len() < 40 {
+        return Err("剪贴板位图数据长度不足".to_string());
+    }
+    let read_u16 = |off: usize| -> u16 { u16::from_le_bytes([dib[off], dib[off + 1]]) };
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes([dib[off], dib[off + 1], dib[off + 2], dib[off + 3]])
+    };
+    let read_i32 = |off: usize| -> i32 {
+        i32::from_le_bytes([dib[off], dib[off + 1], dib[off + 2], dib[off + 3]])
+    };
+
+    let header_size = read_u32(0) as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return Err("无效的位图头尺寸".to_string());
+    }
+    let width_i = read_i32(4);
+    let height_i = read_i32(8);
+    let bit_count = read_u16(14);
+    let compression = read_u32(16);
+    let clr_used = read_u32(32) as usize;
+
+    if width_i <= 0 || height_i == 0 || width_i > 16384 || height_i.unsigned_abs() > 16384 {
+        return Err("不支持的位图尺寸".to_string());
+    }
+    let width = width_i as usize;
+    let height = height_i.unsigned_abs() as usize;
+    let top_down = height_i < 0;
+
+    if bit_count != 24 && bit_count != 32 {
+        return Err(format!("暂不支持 {} 位剪贴板位图", bit_count));
+    }
+    // BI_RGB = 0, BI_BITFIELDS = 3
+    if compression != 0 && compression != 3 {
+        return Err(format!("暂不支持压缩格式为 {} 的剪贴板位图", compression));
+    }
+
+    let mut mask_r = 0x00FF_0000u32;
+    let mut mask_g = 0x0000_FF00u32;
+    let mut mask_b = 0x0000_00FFu32;
+    let mut mask_a = 0xFF00_0000u32;
+    let mut pixel_offset = header_size;
+
+    if compression == 3 {
+        if header_size == 40 {
+            if dib.len() < 52 {
+                return Err("位图掩码数据不完整".to_string());
+            }
+            mask_r = read_u32(40);
+            mask_g = read_u32(44);
+            mask_b = read_u32(48);
+            mask_a = !(mask_r | mask_g | mask_b);
+            pixel_offset += 12;
+        } else if header_size >= 56 {
+            mask_r = read_u32(40);
+            mask_g = read_u32(44);
+            mask_b = read_u32(48);
+            mask_a = read_u32(52);
+        }
+    }
+    pixel_offset = pixel_offset.saturating_add(clr_used.saturating_mul(4));
+
+    let stride = ((width * (bit_count as usize) + 31) / 32) * 4;
+    let needed = pixel_offset
+        .checked_add(stride.checked_mul(height).ok_or("位图尺寸溢出")?)
+        .ok_or("位图偏移溢出")?;
+    if needed > dib.len() {
+        return Err("剪贴板位图像素数据不完整".to_string());
+    }
+
+    let mut rgba = vec![0u8; width * height * 4];
+    let mut any_nonzero_alpha = false;
+
+    for dst_y in 0..height {
+        let src_y = if top_down { dst_y } else { height - 1 - dst_y };
+        let row = &dib[pixel_offset + src_y * stride..pixel_offset + (src_y + 1) * stride];
+        let dst_row = &mut rgba[dst_y * width * 4..(dst_y + 1) * width * 4];
+        if bit_count == 24 {
+            for x in 0..width {
+                let s = x * 3;
+                let d = x * 4;
+                dst_row[d] = row[s + 2];
+                dst_row[d + 1] = row[s + 1];
+                dst_row[d + 2] = row[s];
+                dst_row[d + 3] = 255;
+            }
+            any_nonzero_alpha = true;
+        } else if compression == 3 {
+            for x in 0..width {
+                let s = x * 4;
+                let px = u32::from_le_bytes([row[s], row[s + 1], row[s + 2], row[s + 3]]);
+                let d = x * 4;
+                dst_row[d] = extract_masked_channel(px, mask_r);
+                dst_row[d + 1] = extract_masked_channel(px, mask_g);
+                dst_row[d + 2] = extract_masked_channel(px, mask_b);
+                let a = if mask_a != 0 {
+                    extract_masked_channel(px, mask_a)
+                } else {
+                    255
+                };
+                if a != 0 {
+                    any_nonzero_alpha = true;
+                }
+                dst_row[d + 3] = a;
+            }
+        } else {
+            for x in 0..width {
+                let s = x * 4;
+                let d = x * 4;
+                dst_row[d] = row[s + 2];
+                dst_row[d + 1] = row[s + 1];
+                dst_row[d + 2] = row[s];
+                let a = row[s + 3];
+                if a != 0 {
+                    any_nonzero_alpha = true;
+                }
+                dst_row[d + 3] = a;
+            }
+        }
+    }
+
+    if !any_nonzero_alpha {
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width as u32, height as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("PNG 编码头失败: {}", e))?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|e| format!("PNG 编码像素失败: {}", e))?;
+    }
+    Ok(out)
+}
+
 #[cfg(windows)]
-fn read_clipboard_drop_files() -> Result<(Vec<String>, bool), String> {
+fn read_clipboard_payload() -> Result<ClipboardPayload, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
     };
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
+    const CF_DIB: u32 = 8;
+    const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
+    const CF_DIBV5: u32 = 17;
     const DROPEFFECT_MOVE: u32 = 2;
 
     unsafe {
         OpenClipboard(None).map_err(|e| format!("打开系统剪贴板失败: {}", e))?;
-        let res = (|| -> Result<(Vec<String>, bool), String> {
-            let Ok(hdata) = GetClipboardData(CF_HDROP) else {
-                return Ok((Vec::new(), false));
-            };
-            let hdrop = HDROP(hdata.0);
-            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-            let mut files = Vec::with_capacity(count as usize);
-            for i in 0..count {
-                let len = DragQueryFileW(hdrop, i, None);
-                if len == 0 {
-                    continue;
+        let res = (|| -> Result<ClipboardPayload, String> {
+            // 1. Files (CF_HDROP)
+            if let Ok(hdata) = GetClipboardData(CF_HDROP) {
+                let hdrop = HDROP(hdata.0);
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                let mut files = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, None);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if copied > 0 {
+                        files.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                    }
                 }
-                let mut buf = vec![0u16; (len + 1) as usize];
-                let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
-                if copied > 0 {
-                    files.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                if !files.is_empty() {
+                    let mut is_cut = false;
+                    let fmt_name: Vec<u16> = "Preferred DropEffect"
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let fmt = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr()));
+                    if fmt != 0 {
+                        if let Ok(heff) = GetClipboardData(fmt) {
+                            let ptr = GlobalLock(HGLOBAL(heff.0)) as *const u32;
+                            if !ptr.is_null() {
+                                is_cut = (*ptr & DROPEFFECT_MOVE) != 0;
+                                let _ = GlobalUnlock(HGLOBAL(heff.0));
+                            }
+                        }
+                    }
+                    if is_cut {
+                        let _ = EmptyClipboard();
+                    }
+                    return Ok(ClipboardPayload::Files {
+                        sources: files,
+                        is_cut,
+                    });
                 }
             }
 
-            // Check Preferred DropEffect for Cut (move) vs Copy
-            let mut is_cut = false;
-            let fmt_name: Vec<u16> = "Preferred DropEffect"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let fmt = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr()));
-            if fmt != 0 {
-                if let Ok(heff) = GetClipboardData(fmt) {
-                    let ptr = GlobalLock(HGLOBAL(heff.0)) as *const u32;
-                    if !ptr.is_null() {
-                        is_cut = (*ptr & DROPEFFECT_MOVE) != 0;
-                        let _ = GlobalUnlock(HGLOBAL(heff.0));
+            // 2. Registered "PNG" image format (used by Snipaste, Chrome, WeChat, etc.)
+            let png_fmt_name: Vec<u16> = "PNG".encode_utf16().chain(std::iter::once(0)).collect();
+            let png_fmt = RegisterClipboardFormatW(PCWSTR(png_fmt_name.as_ptr()));
+            if png_fmt != 0 {
+                if let Ok(hpng) = GetClipboardData(png_fmt) {
+                    let hmem = HGLOBAL(hpng.0);
+                    let size = GlobalSize(hmem);
+                    if size > 8 {
+                        let ptr = GlobalLock(hmem) as *const u8;
+                        if !ptr.is_null() {
+                            let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+                            let _ = GlobalUnlock(hmem);
+                            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                return Ok(ClipboardPayload::PngBytes(bytes));
+                            }
+                        }
                     }
                 }
             }
 
-            if is_cut && !files.is_empty() {
-                let _ = EmptyClipboard();
+            // 3. Standard DIB bitmap (CF_DIBV5 / CF_DIB)
+            for fmt in [CF_DIBV5, CF_DIB] {
+                if let Ok(hdib) = GetClipboardData(fmt) {
+                    let hmem = HGLOBAL(hdib.0);
+                    let size = GlobalSize(hmem);
+                    if size >= 40 {
+                        let ptr = GlobalLock(hmem) as *const u8;
+                        if !ptr.is_null() {
+                            let dib = std::slice::from_raw_parts(ptr, size).to_vec();
+                            let _ = GlobalUnlock(hmem);
+                            if let Ok(png_bytes) = dib_bytes_to_png(&dib) {
+                                return Ok(ClipboardPayload::PngBytes(png_bytes));
+                            }
+                        }
+                    }
+                }
             }
 
-            Ok((files, is_cut))
+            // 4. Plain Unicode text (CF_UNICODETEXT)
+            if let Ok(htext) = GetClipboardData(CF_UNICODETEXT) {
+                let hmem = HGLOBAL(htext.0);
+                let size = GlobalSize(hmem);
+                if size >= 2 {
+                    let ptr = GlobalLock(hmem) as *const u16;
+                    if !ptr.is_null() {
+                        let max_units = size / 2;
+                        let slice = std::slice::from_raw_parts(ptr, max_units);
+                        let len = slice.iter().position(|&c| c == 0).unwrap_or(max_units);
+                        let text = String::from_utf16_lossy(&slice[..len]);
+                        let _ = GlobalUnlock(hmem);
+                        if !text.trim().is_empty() {
+                            return Ok(ClipboardPayload::Text(text));
+                        }
+                    }
+                }
+            }
+
+            Ok(ClipboardPayload::Empty)
         })();
         let _ = CloseClipboard();
         res
@@ -2128,8 +2433,8 @@ fn read_clipboard_drop_files() -> Result<(Vec<String>, bool), String> {
 }
 
 #[cfg(not(windows))]
-fn read_clipboard_drop_files() -> Result<(Vec<String>, bool), String> {
-    Ok((Vec::new(), false))
+fn read_clipboard_payload() -> Result<ClipboardPayload, String> {
+    Ok(ClipboardPayload::Empty)
 }
 
 fn copy_item_to_folder_inner(
@@ -2212,10 +2517,7 @@ pub fn paste_files_from_clipboard(
     target_dir: Option<&str>,
     fence_folder: Option<&str>,
 ) -> Result<(Vec<String>, bool, Vec<String>), String> {
-    let (sources, is_cut) = read_clipboard_drop_files()?;
-    if sources.is_empty() {
-        return Ok((Vec::new(), false, Vec::new()));
-    }
+    let payload = read_clipboard_payload()?;
 
     let dest_folder = match target_dir {
         Some(dir) if !dir.trim().is_empty() => dir.to_string(),
@@ -2224,20 +2526,46 @@ pub fn paste_files_from_clipboard(
             .to_string(),
     };
 
-    let mut pasted_paths = Vec::new();
-    let mut moved_sources = Vec::new();
-    for src in sources {
-        if is_cut {
-            if let Ok(dest) = move_item_to_folder_inner(&src, &dest_folder, Some(app)) {
-                pasted_paths.push(dest);
-                moved_sources.push(src);
+    match payload {
+        ClipboardPayload::Files { sources, is_cut } => {
+            let mut pasted_paths = Vec::new();
+            let mut moved_sources = Vec::new();
+            for src in sources {
+                if is_cut {
+                    if let Ok(dest) = move_item_to_folder_inner(&src, &dest_folder, Some(app)) {
+                        pasted_paths.push(dest);
+                        moved_sources.push(src);
+                    }
+                } else if let Ok(dest) = copy_item_to_folder_inner(&src, &dest_folder, Some(app)) {
+                    pasted_paths.push(dest);
+                }
             }
-        } else if let Ok(dest) = copy_item_to_folder_inner(&src, &dest_folder, Some(app)) {
-            pasted_paths.push(dest);
+            Ok((pasted_paths, is_cut, moved_sources))
         }
+        ClipboardPayload::PngBytes(png_bytes) => {
+            let dir = PathBuf::from(&dest_folder);
+            if !dir.exists() {
+                fs::create_dir_all(&dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
+            }
+            let file_name = format!("截图_{}.png", local_timestamp_stamp());
+            let dest = unique_path_in_dir(&dir, std::ffi::OsStr::new(&file_name));
+            fs::write(&dest, &png_bytes).map_err(|e| format!("保存剪贴板图片失败: {}", e))?;
+            notify_shell_path_change(&dest, false, true);
+            Ok((vec![dest.to_string_lossy().to_string()], false, Vec::new()))
+        }
+        ClipboardPayload::Text(text) => {
+            let dir = PathBuf::from(&dest_folder);
+            if !dir.exists() {
+                fs::create_dir_all(&dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
+            }
+            let file_name = format!("便签_{}.txt", local_timestamp_stamp());
+            let dest = unique_path_in_dir(&dir, std::ffi::OsStr::new(&file_name));
+            fs::write(&dest, text.as_bytes()).map_err(|e| format!("保存剪贴板文本失败: {}", e))?;
+            notify_shell_path_change(&dest, false, true);
+            Ok((vec![dest.to_string_lossy().to_string()], false, Vec::new()))
+        }
+        ClipboardPayload::Empty => Ok((Vec::new(), false, Vec::new())),
     }
-
-    Ok((pasted_paths, is_cut, moved_sources))
 }
 
 fn create_new_entry_in_dir(dir: &Path, is_dir: bool, base_name: &str) -> Result<String, String> {
@@ -2577,15 +2905,22 @@ mod tests {
                 height: 240.0,
                 collapsed: false,
                 color: String::new(),
-                tabs: vec![crate::rules::FenceTab {
-                    id: "tab-1".to_string(),
-                    title: "文件".to_string(),
-                    mapped_path: None,
-                    item_paths: vec![
-                        legacy_file.to_string_lossy().to_string(),
-                        legacy_slot_file.to_string_lossy().to_string(),
-                    ],
-                }],
+                tabs: vec![
+                    crate::rules::FenceTab {
+                        id: "tab-1".to_string(),
+                        title: "文件".to_string(),
+                        mapped_path: None,
+                        item_paths: vec![legacy_file.to_string_lossy().to_string()],
+                        vault_folder: None,
+                    },
+                    crate::rules::FenceTab {
+                        id: "tab-1b".to_string(),
+                        title: "不常用文件".to_string(),
+                        mapped_path: None,
+                        item_paths: vec![legacy_slot_file.to_string_lossy().to_string()],
+                        vault_folder: None,
+                    },
+                ],
                 active_tab_id: "tab-1".to_string(),
                 view_mode: "grid".to_string(),
                 locked: false,
@@ -2611,6 +2946,7 @@ mod tests {
                     title: "文件".to_string(),
                     mapped_path: None,
                     item_paths: vec![],
+                    vault_folder: None,
                 }],
                 active_tab_id: "tab-2".to_string(),
                 view_mode: "grid".to_string(),
@@ -2626,27 +2962,34 @@ mod tests {
             },
         ];
 
-        // 1. Sync creates distinct folders ("文件" and "文件 (2)") and migrates legacy items
+        // 1. Sync creates distinct folders per tab ("文件", "不常用文件", "文件 (2)") and migrates legacy items
         let changed = sync_fences_vault_dirs_with_root(&mut cfg, &vault);
         assert!(changed);
-        assert_eq!(cfg.fences[0].vault_folder.as_deref(), Some("文件"));
-        assert_eq!(cfg.fences[1].vault_folder.as_deref(), Some("文件 (2)"));
+        assert_eq!(cfg.fences[0].tabs[0].vault_folder.as_deref(), Some("文件"));
+        assert_eq!(
+            cfg.fences[0].tabs[1].vault_folder.as_deref(),
+            Some("不常用文件")
+        );
+        assert_eq!(
+            cfg.fences[1].tabs[0].vault_folder.as_deref(),
+            Some("文件 (2)")
+        );
         assert!(vault.join("文件").join("notes.txt").exists());
-        assert!(vault.join("文件").join("dup.txt").exists());
+        assert!(vault.join("不常用文件").join("dup.txt").exists());
         assert!(!legacy_slot.exists(), "Empty legacy slot-* dir should be removed");
 
-        // 2. Rename fence folder cleanly
+        // 2. Rename tab folder cleanly
         let renamed = rename_fence_vault_dir_with_root(
             &vault,
             "文件",
             "工作/资料*",
-            &["文件 (2)".to_string()],
+            &["不常用文件".to_string(), "文件 (2)".to_string()],
         )
         .unwrap();
         assert_eq!(renamed.0, "工作_资料_");
         assert!(vault.join("工作_资料_").join("notes.txt").exists());
 
-        // 3. Restoring a single file does NOT delete the fence's own vault folder
+        // 3. Restoring a single file does NOT delete the tab's own vault folder
         let notes_in_fence = vault.join("工作_资料_").join("notes.txt");
         let restored =
             restore_to_desktop_with_dirs(&notes_in_fence.to_string_lossy(), &desktop, &vault)
@@ -2654,18 +2997,50 @@ mod tests {
         assert!(Path::new(&restored).exists());
         assert!(vault.join("工作_资料_").exists());
 
-        // 4. restore_all_vault_files_with_dirs unpacks known fence folders without moving the fence folder itself
+        // 4. restore_all_vault_files_with_dirs unpacks known tab folders without moving the container folders
         let count = restore_all_vault_files_with_dirs(
             &desktop,
             &vault,
-            &["工作_资料_".to_string(), "文件 (2)".to_string()],
+            &[
+                "工作_资料_".to_string(),
+                "不常用文件".to_string(),
+                "文件 (2)".to_string(),
+            ],
         )
         .unwrap();
         assert_eq!(count, 1);
         assert!(desktop.join("dup.txt").exists());
-        assert!(!desktop.join("工作_资料_").exists());
-        assert!(vault.join("工作_资料_").exists());
+        assert!(!desktop.join("不常用文件").exists());
+        assert!(vault.join("不常用文件").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_dib_bytes_to_png_24bit_and_32bit() {
+        // 2x1 32-bit BGRA bottom-up DIB with zeroed alpha (typical Win32 GDI screenshot)
+        let mut dib = vec![0u8; 40 + 8];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        dib[4..8].copy_from_slice(&2i32.to_le_bytes()); // biWidth
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes()); // biHeight
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
+        // Pixel 0: pure red in BGRA (0, 0, 255, 0)
+        dib[40..44].copy_from_slice(&[0, 0, 255, 0]);
+        // Pixel 1: pure blue in BGRA (255, 0, 0, 0)
+        dib[44..48].copy_from_slice(&[255, 0, 0, 0]);
+
+        let png_bytes = dib_bytes_to_png(&dib).unwrap();
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Decode PNG back and verify alpha was fixed to 255 and RGB order is correct
+        let decoder = png::Decoder::new(&png_bytes[..]);
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.width, 2);
+        assert_eq!(info.height, 1);
+        assert_eq!(&buf[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&buf[4..8], &[0, 0, 255, 255]);
     }
 }

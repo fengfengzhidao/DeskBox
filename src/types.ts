@@ -19,6 +19,7 @@ export interface FenceTab {
   title: string;
   mapped_path: string | null;
   item_paths: string[];
+  vault_folder?: string | null;
 }
 
 export interface Fence {

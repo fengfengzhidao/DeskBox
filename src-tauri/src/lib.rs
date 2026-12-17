@@ -469,6 +469,101 @@ fn notify_organize_result(app: AppHandle, count: usize) {
     let _ = app.emit("organize-completed", count);
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct QuickLookItemPayload {
+    path: String,
+    name: String,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct QuickLookOpenPayload {
+    items: Vec<QuickLookItemPayload>,
+    index: usize,
+    theme: String,
+}
+
+#[derive(Default)]
+struct QuickLookState(std::sync::Mutex<Option<QuickLookOpenPayload>>);
+
+#[tauri::command]
+fn get_quicklook_payload(state: State<QuickLookState>) -> Option<QuickLookOpenPayload> {
+    state.0.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+fn open_quicklook_window(
+    app: AppHandle,
+    items: Vec<QuickLookItemPayload>,
+    index: usize,
+    theme: String,
+    state: State<QuickLookState>,
+) -> Result<(), String> {
+    let payload = QuickLookOpenPayload {
+        items,
+        index,
+        theme,
+    };
+    if let Ok(mut guard) = state.0.lock() {
+        *guard = Some(payload.clone());
+    }
+
+    let Some(win) = app.get_webview_window("quicklook") else {
+        return Err("未找到快速预览窗口".to_string());
+    };
+
+    let _ = app.emit_to("quicklook", "quicklook-open", payload);
+
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(win) = app_clone.get_webview_window("quicklook") else {
+            return;
+        };
+        let cursor = fs_ops::get_cursor_screen_pos();
+        if let Ok(monitors) = win.available_monitors() {
+            let target_mon = cursor
+                .and_then(|(cx, cy)| {
+                    monitors.iter().find(|m| {
+                        let pos = m.position();
+                        let size = m.size();
+                        cx >= pos.x
+                            && cx < pos.x + size.width as i32
+                            && cy >= pos.y
+                            && cy < pos.y + size.height as i32
+                    })
+                })
+                .or_else(|| monitors.first());
+            if let Some(mon) = target_mon {
+                let mpos = mon.position();
+                let msize = mon.size();
+                let wsize = win
+                    .outer_size()
+                    .unwrap_or(tauri::PhysicalSize::new(940, 680));
+                let x = mpos.x + ((msize.width as i32 - wsize.width as i32) / 2);
+                let y = mpos.y + ((msize.height as i32 - wsize.height as i32) / 2);
+                let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+            }
+        }
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    });
+    let _ = win;
+    Ok(())
+}
+
+#[tauri::command]
+fn close_quicklook_window(app: AppHandle, state: State<QuickLookState>) {
+    if let Ok(mut guard) = state.0.lock() {
+        *guard = None;
+    }
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_clone.get_webview_window("quicklook") {
+            let _ = win.hide();
+        }
+    });
+}
+
 #[tauri::command]
 fn open_settings_window(app: AppHandle) {
     if let Some(win) = app.get_webview_window("settings") {
@@ -486,9 +581,17 @@ fn update_hit_rects(rects: Vec<HitRect>, state: State<HitTestState>) {
 }
 
 #[tauri::command]
-fn set_modal_open(app: AppHandle, open: bool, state: State<HitTestState>) {
+fn set_modal_open(
+    app: AppHandle,
+    open: bool,
+    elevate: Option<bool>,
+    state: State<HitTestState>,
+) {
     if let Ok(mut guard) = state.modal_open.lock() {
         *guard = open;
+    }
+    if let Some(should_elevate) = elevate {
+        desktop_layer::set_overlay_elevated(&app, &state, should_elevate);
     }
     if open && !state.native_drag_active.load(std::sync::atomic::Ordering::Acquire) {
         if let Some(win) = app.get_webview_window("main") {
@@ -583,6 +686,7 @@ pub fn run() {
         .manage(FsWatcherState::default())
         .manage(SearchEngineState::default())
         .manage(GlobalHotkeyState::default())
+        .manage(QuickLookState::default())
         .setup(|app| {
             let app_handle = app.handle().clone();
             let config = rules::load_config(&app_handle);
@@ -707,8 +811,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                if window.label() == "settings" || window.label() == "search" {
-                    // Hide settings/search window instead of exiting the desktop overlay
+                if window.label() == "settings"
+                    || window.label() == "search"
+                    || window.label() == "quicklook"
+                {
+                    // Hide auxiliary windows instead of exiting the desktop overlay
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -757,6 +864,9 @@ pub fn run() {
             trigger_one_click_organize,
             notify_organize_result,
             open_settings_window,
+            open_quicklook_window,
+            close_quicklook_window,
+            get_quicklook_payload,
             update_hit_rects,
             set_modal_open,
             set_click_through_enabled,

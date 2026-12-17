@@ -425,7 +425,7 @@ export const SettingsApp: React.FC = () => {
       config.fences.length
     );
     const vaultFolder = await invoke<string>("ensure_fence_vault_dir", {
-      fenceId,
+      fenceId: tabId,
       fenceTitle: title,
       existingFolder: null,
     }).catch(() => null);
@@ -443,6 +443,7 @@ export const SettingsApp: React.FC = () => {
           title,
           mapped_path: null,
           item_paths: [],
+          vault_folder: vaultFolder,
         },
       ],
       active_tab_id: tabId,
@@ -454,18 +455,31 @@ export const SettingsApp: React.FC = () => {
     setNewFenceTitle("");
   };
 
-  const handleAddTabToFence = (fenceId: string, mappedPath: string | null = null) => {
+  const handleAddTabToFence = async (
+    fenceId: string,
+    mappedPath: string | null = null
+  ) => {
+    const targetFence = config.fences.find((f) => f.id === fenceId);
+    if (!targetFence) return;
+    const tabId = `tab-${Date.now()}`;
+    const label = mappedPath
+      ? mappedPath.split(/[\\/]/).filter(Boolean).pop() || mappedPath
+      : `标签 ${targetFence.tabs.length + 1}`;
+    const vaultFolder = mappedPath
+      ? null
+      : await invoke<string>("ensure_fence_vault_dir", {
+          fenceId: tabId,
+          fenceTitle: label,
+          existingFolder: null,
+        }).catch(() => null);
     const nextFences = config.fences.map((f) => {
       if (f.id !== fenceId) return f;
-      const tabId = `tab-${Date.now()}`;
-      const label = mappedPath
-        ? mappedPath.split(/[\\/]/).filter(Boolean).pop() || mappedPath
-        : `标签 ${f.tabs.length + 1}`;
       const newTab: FenceTab = {
         id: tabId,
         title: label,
         mapped_path: mappedPath,
         item_paths: [],
+        vault_folder: vaultFolder,
       };
       return {
         ...f,
@@ -538,10 +552,15 @@ export const SettingsApp: React.FC = () => {
         .filter((t) => !t.mapped_path)
         .flatMap((t) => t.item_paths);
       await restorePathsToDesktop(paths);
-      if (target.vault_folder) {
-        invoke("remove_empty_fence_vault_dir", {
-          folderName: target.vault_folder,
-        }).catch(console.error);
+      const foldersToClean = new Set<string>();
+      for (const t of target.tabs) {
+        if (t.vault_folder) foldersToClean.add(t.vault_folder);
+      }
+      if (target.vault_folder) foldersToClean.add(target.vault_folder);
+      for (const folderName of foldersToClean) {
+        invoke("remove_empty_fence_vault_dir", { folderName }).catch(
+          console.error
+        );
       }
     }
     persistConfig({
@@ -556,7 +575,17 @@ export const SettingsApp: React.FC = () => {
     if (targetTab && !targetTab.mapped_path) {
       await restorePathsToDesktop(targetTab.item_paths);
     }
-    if (targetFence && targetFence.tabs.length <= 1 && targetFence.vault_folder) {
+    if (targetTab?.vault_folder) {
+      invoke("remove_empty_fence_vault_dir", {
+        folderName: targetTab.vault_folder,
+      }).catch(console.error);
+    }
+    if (
+      targetFence &&
+      targetFence.tabs.length <= 1 &&
+      targetFence.vault_folder &&
+      targetFence.vault_folder !== targetTab?.vault_folder
+    ) {
       invoke("remove_empty_fence_vault_dir", {
         folderName: targetFence.vault_folder,
       }).catch(console.error);
@@ -833,7 +862,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.8.3</div>
+            <div className="brand-sub">控制中心 v1.9.0</div>
           </div>
         </div>
 
@@ -2247,7 +2276,7 @@ export const SettingsApp: React.FC = () => {
                   </span>
                   <div className="setting-info">
                     <div className="setting-title">
-                      当前版本 v{updateInfo?.current_version ?? "1.8.3"}
+                      当前版本 v{updateInfo?.current_version ?? "1.9.0"}
                       {updateInfo?.has_update && (
                         <span className="update-new-badge">
                           新版本 v{updateInfo.latest_version}

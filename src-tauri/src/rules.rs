@@ -9,6 +9,8 @@ pub struct FenceTab {
     pub title: String,
     pub mapped_path: Option<String>,
     pub item_paths: Vec<String>,
+    #[serde(default)]
+    pub vault_folder: Option<String>,
 }
 
 fn default_view_mode() -> String {
