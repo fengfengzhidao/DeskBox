@@ -737,7 +737,7 @@ pub fn init_desktop_layer(
     #[cfg(windows)]
     {
         win32_impl::setup_desktop_overlay(&window, always_on_bottom);
-        win32_impl::start_desktop_double_click_hook(app.clone());
+        if !crate::fs_ops::isolated_dev() { win32_impl::start_desktop_double_click_hook(app.clone()); }
     }
 
     let rects = Arc::clone(&state.rects);
@@ -855,6 +855,7 @@ pub fn init_desktop_layer(
 }
 
 pub fn set_native_icons_visible(visible: bool) -> Result<(), String> {
+    if crate::fs_ops::isolated_dev() { return Ok(()); }
     #[cfg(windows)]
     {
         win32_impl::set_native_desktop_icons_visible(visible)

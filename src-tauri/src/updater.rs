@@ -8,8 +8,7 @@ use tauri::{AppHandle, Emitter};
 const REPO_OWNER_AND_NAME: &str = "fengfengzhidao/DeskBox";
 const REPO_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/fengfengzhidao/DeskBox/releases/latest";
-const REPO_LATEST_RELEASE_WEB: &str =
-    "https://github.com/fengfengzhidao/DeskBox/releases/latest";
+const REPO_LATEST_RELEASE_WEB: &str = "https://github.com/fengfengzhidao/DeskBox/releases/latest";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateInfo {
@@ -35,6 +34,8 @@ pub struct UpdateProgress {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
     size: u64,
 }
 
@@ -132,11 +133,10 @@ fn format_rate_limit_hint(resp: &ureq::Response) -> String {
 fn is_github_rate_limited(err: &ureq::Error) -> bool {
     match err {
         ureq::Error::Status(429, _) => true,
-        ureq::Error::Status(403, resp) => {
-            resp.header("x-ratelimit-remaining")
-                .map(|v| v.trim() == "0")
-                .unwrap_or(true)
-        }
+        ureq::Error::Status(403, resp) => resp
+            .header("x-ratelimit-remaining")
+            .map(|v| v.trim() == "0")
+            .unwrap_or(true),
         _ => false,
     }
 }
@@ -147,7 +147,10 @@ fn format_github_error(action: &str, err: &ureq::Error) -> String {
             if is_github_rate_limited(err) {
                 format!("{}：{}", action, format_rate_limit_hint(resp))
             } else {
-                format!("{}：访问被拒绝（HTTP {}），请检查网络或代理设置", action, code)
+                format!(
+                    "{}：访问被拒绝（HTTP {}），请检查网络或代理设置",
+                    action, code
+                )
             }
         }
         ureq::Error::Status(code, _) => {
@@ -161,11 +164,7 @@ fn extract_tag_from_release_url(url: &str) -> Option<String> {
     let marker = "/releases/tag/";
     let idx = url.find(marker)?;
     let tail = &url[idx + marker.len()..];
-    let tag = tail
-        .split(['?', '#', '/'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let tag = tail.split(['?', '#', '/']).next().unwrap_or("").trim();
     if tag.is_empty() {
         None
     } else {
@@ -194,6 +193,7 @@ fn parse_assets_from_expanded_html(html: &str, tag_name: &str) -> Vec<GithubAsse
                     "https://github.com/{}/releases/download/{}/{}",
                     REPO_OWNER_AND_NAME, tag_name, name
                 ),
+                digest: None,
                 size: 0,
             });
         }
@@ -254,7 +254,7 @@ fn check_for_updates_via_web_fallback(
 
     let picked = pick_platform_asset(&assets);
     let release_notes = format!(
-        "### DeskBox v{}\n\n> 当前网络节点触发了 GitHub API 匿名限流，已自动通过备用通道获取最新版本信息。\n\n- 可直接点击右上角 **立即更新** 下载安装包，或点击 **前往 GitHub 查看** 阅读完整更新日志。",
+        "### DeskBox v{}\n\n> 当前网络节点触发了 GitHub API 匿名限流，已自动通过备用通道获取最新版本信息。\n\n- 自动安装需要在线核验摘要，请稍后重试或点击 **前往 GitHub 查看**。",
         latest_clean
     );
 
@@ -305,8 +305,7 @@ pub fn check_for_updates(proxy_url: Option<&str>) -> Result<UpdateInfo, String> 
         Ok(r) => r,
         Err(err) => {
             if is_github_rate_limited(&err) {
-                if let Ok(fallback_info) =
-                    check_for_updates_via_web_fallback(&agent, &ua, &current)
+                if let Ok(fallback_info) = check_for_updates_via_web_fallback(&agent, &ua, &current)
                 {
                     return Ok(fallback_info);
                 }
@@ -319,7 +318,11 @@ pub fn check_for_updates(proxy_url: Option<&str>) -> Result<UpdateInfo, String> 
         .into_json()
         .map_err(|e| format!("解析版本信息失败：{}", e))?;
 
-    let latest_clean = release.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let latest_clean = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
     let has_update = is_newer_version(&current, &latest_clean);
     let picked = pick_platform_asset(&release.assets);
 
@@ -339,6 +342,21 @@ pub fn check_for_updates(proxy_url: Option<&str>) -> Result<UpdateInfo, String> 
     })
 }
 
+fn verify_asset(asset: &GithubAsset, size: u64, digest: &[u8]) -> Result<(), String> {
+    let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if size == 0
+        || size != asset.size
+        || asset
+            .digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            != Some(&hash)
+    {
+        return Err("安装包大小或 SHA-256 校验失败，已取消安装".into());
+    }
+    Ok(())
+}
+
 pub fn download_and_install_update(
     app: &AppHandle,
     download_url: &str,
@@ -348,17 +366,36 @@ pub fn download_and_install_update(
     let current = env!("CARGO_PKG_VERSION");
     let ua = format!("DeskBox/{}", current);
 
-    let safe_name = Path::new(asset_name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("DeskBox-update.exe");
-
-    let update_dir = std::env::temp_dir().join("DeskBox-Update");
-    fs::create_dir_all(&update_dir).map_err(|e| format!("创建临时目录失败：{}", e))?;
-    let target_path = update_dir.join(safe_name);
-
+    // Resolve the release independently of WebView-supplied parameters.
     let agent = build_http_agent(proxy_url, 15, 60)?;
+    let release: GithubRelease = agent
+        .get(REPO_LATEST_RELEASE_API)
+        .set("User-Agent", &ua)
+        .call()
+        .map_err(|e| format_github_error("无法核验安装包，请稍后重试或前往 GitHub", &e))?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    let asset = pick_platform_asset(&release.assets).ok_or("无适用的安装包")?;
+    if !is_newer_version(current, &release.tag_name)
+        || asset.name != asset_name
+        || asset.browser_download_url != download_url
+        || !download_url.starts_with(&format!(
+            "https://github.com/{}/releases/download/",
+            REPO_OWNER_AND_NAME
+        ))
+        || asset.digest.is_none()
+        || Path::new(asset_name).file_name().and_then(|s| s.to_str()) != Some(asset_name)
+    {
+        return Err("无法确认安装包来源和摘要，已取消更新".into());
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let update_dir = std::env::temp_dir().join(format!("DeskBox-Update-{stamp}"));
+    fs::create_dir(&update_dir).map_err(|e| format!("创建临时目录失败：{}", e))?;
+    let target_path = update_dir.join(asset_name);
+    let mut verifier = ring::digest::Context::new(&ring::digest::SHA256);
 
     let resp = agent
         .get(download_url)
@@ -372,7 +409,8 @@ pub fn download_and_install_update(
         .unwrap_or(0);
 
     let mut reader = resp.into_reader();
-    let mut file = File::create(&target_path).map_err(|e| format!("创建安装文件失败：{}", e))?;
+    let mut file =
+        File::create_new(&target_path).map_err(|e| format!("创建安装文件失败：{}", e))?;
 
     let mut buf = [0u8; 65536];
     let mut downloaded: u64 = 0;
@@ -396,6 +434,7 @@ pub fn download_and_install_update(
         }
         file.write_all(&buf[..n])
             .map_err(|e| format!("写入安装包失败：{}", e))?;
+        verifier.update(&buf[..n]);
         downloaded += n as u64;
 
         if last_emit.elapsed() >= Duration::from_millis(120) {
@@ -417,7 +456,9 @@ pub fn download_and_install_update(
     }
 
     file.flush().map_err(|e| format!("保存安装包失败：{}", e))?;
+    file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
+    verify_asset(asset, downloaded, verifier.finish().as_ref())?;
 
     let _ = app.emit(
         "update-download-progress",
@@ -544,6 +585,24 @@ fn launch_installer(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_modified_or_truncated_updates() {
+        let mut asset = GithubAsset {
+            name: "demo.exe".into(),
+            browser_download_url: String::new(),
+            size: 3,
+            digest: Some(
+                "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            ),
+        };
+        let hash = ring::digest::digest(&ring::digest::SHA256, b"abc");
+        assert!(verify_asset(&asset, 3, hash.as_ref()).is_ok());
+        assert!(verify_asset(&asset, 2, hash.as_ref()).is_err());
+        assert!(verify_asset(&asset, 3, &[0; 32]).is_err());
+        asset.digest = None;
+        assert!(verify_asset(&asset, 3, hash.as_ref()).is_err());
+    }
 
     #[test]
     fn test_semver_comparison() {

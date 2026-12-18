@@ -83,7 +83,9 @@ interface FenceCardProps {
   hoverTargetTabId: string | null;
   hoverTargetFenceId: string | null;
   itemsByTab: Record<string, DesktopItem[]>;
+  onDissolveTab: (fenceId: string, tabId: string) => void;
   onUpdate: (updated: Fence) => void;
+  onPreviewBounds: (bounds: Pick<Fence, "id" | "x" | "y" | "width" | "height"> | null) => void;
   onChangeIconSize: (fenceId: string, size: number) => void;
   onSelectItems: (
     fenceId: string,
@@ -164,7 +166,9 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   hoverTargetTabId,
   hoverTargetFenceId,
   itemsByTab,
+  onDissolveTab,
   onUpdate,
+  onPreviewBounds,
   onChangeIconSize,
   onSelectItems,
   onActivateFence,
@@ -831,6 +835,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       dy: grabUnscaledY,
     };
 
+    let moved: Fence | undefined;
     const currentW = fence.width;
     const currentH = fence.collapsed ? 40 : fence.height;
 
@@ -856,14 +861,13 @@ export const FenceCard: React.FC<FenceCardProps> = ({
         monitors,
         windowScale
       );
-      onUpdate({
-        ...fence,
-        x: snapped.x,
-        y: snapped.y,
-      });
+      moved = { ...fence, x: snapped.x, y: snapped.y };
+      onPreviewBounds({ id: fence.id, x: moved.x, y: moved.y, width: fence.width, height: fence.height });
     };
     const onMouseUp = () => {
       dragOffset.current = null;
+      onPreviewBounds(null);
+      if (moved) onUpdate(moved);
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
     };
@@ -881,6 +885,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       if (locked) return;
       e.preventDefault();
       e.stopPropagation();
+      let resized: Fence | undefined;
       resizeStart.current = {
         dir,
         mx: e.clientX,
@@ -911,15 +916,12 @@ export const FenceCard: React.FC<FenceCardProps> = ({
           windowScale
         );
 
-        onUpdate({
-          ...fence,
-          x: snapped.x,
-          y: snapped.y,
-          width: snapped.width,
-          height: snapped.height,
-        });
+        resized = { ...fence, ...snapped };
+        onPreviewBounds({ id: fence.id, ...snapped });
       };
       const onMouseUp = () => {
+        onPreviewBounds(null);
+        if (resized) onUpdate(resized);
         resizeStart.current = null;
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", onMouseUp);
@@ -941,28 +943,6 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       tabs: [...fence.tabs, newTab],
       active_tab_id: newTabId,
       collapsed: false,
-    });
-  };
-
-  const handleCloseTab = (tabId: string) => {
-    if (fence.tabs.length <= 1) return;
-    const closingTab = fence.tabs.find((t) => t.id === tabId);
-    const remaining = fence.tabs.filter((t) => t.id !== tabId);
-
-    if (closingTab && !closingTab.mapped_path && closingTab.item_paths.length > 0) {
-      const fallback = remaining.find((t) => !t.mapped_path);
-      if (fallback) {
-        fallback.item_paths = Array.from(
-          new Set([...fallback.item_paths, ...closingTab.item_paths])
-        );
-      }
-    }
-
-    onUpdate({
-      ...fence,
-      tabs: remaining,
-      active_tab_id:
-        fence.active_tab_id === tabId ? remaining[0].id : fence.active_tab_id,
     });
   };
 
@@ -1208,10 +1188,10 @@ export const FenceCard: React.FC<FenceCardProps> = ({
                   {fence.tabs.length > 1 && !fence.collapsed && !hideControls && (
                     <button
                       className="tab-close-btn"
-                      title="关闭标签"
+                      title="解散标签并还原收纳的文件"
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleCloseTab(tab.id);
+                        onDissolveTab(fence.id, tab.id);
                       }}
                     >
                       ×

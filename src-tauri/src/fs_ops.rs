@@ -45,15 +45,26 @@ impl Default for FsWatcherState {
     }
 }
 
+pub fn isolated_dev() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("DESKBOX_DEV_DESKTOP").is_some()
+}
+
+pub fn desktop_dir() -> Option<PathBuf> {
+    if isolated_dev() {
+        return std::env::var_os("DESKBOX_DEV_DESKTOP").map(PathBuf::from);
+    }
+    dirs::desktop_dir()
+}
+
 pub fn get_desktop_paths() -> Vec<(PathBuf, &'static str)> {
     let mut paths = Vec::new();
-    if let Some(user_desktop) = dirs::desktop_dir() {
+    if let Some(user_desktop) = desktop_dir() {
         if user_desktop.exists() {
             paths.push((user_desktop, "user_desktop"));
         }
     }
     let public_desktop = PathBuf::from(r"C:\Users\Public\Desktop");
-    if public_desktop.exists() {
+    if !isolated_dev() && public_desktop.exists() {
         paths.push((public_desktop, "public_desktop"));
     }
     paths
@@ -281,7 +292,9 @@ pub fn open_shell_item(path: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn resolve_lnk_hicon_no_arrow(lnk_path: &str) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+fn resolve_lnk_hicon_no_arrow(
+    lnk_path: &str,
+) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
     use std::mem::size_of;
     use windows::core::{Interface, PCWSTR};
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, WIN32_FIND_DATAW};
@@ -297,7 +310,7 @@ fn resolve_lnk_hicon_no_arrow(lnk_path: &str) -> Option<windows::Win32::UI::Wind
 
     let wide_lnk: Vec<u16> = lnk_path.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let result = (|| -> Option<HICON> {
             let link: IShellLinkW =
                 CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -345,7 +358,9 @@ fn resolve_lnk_hicon_no_arrow(lnk_path: &str) -> Option<windows::Win32::UI::Wind
             }
             None
         })();
-        CoUninitialize();
+        if initialized {
+            CoUninitialize();
+        }
         result
     }
 }
@@ -398,7 +413,12 @@ fn extract_icon_as_png_data_url(path: &str, show_shortcut_arrow: bool) -> Option
             icon_info.hbmMask
         };
 
-        if GetObjectW(hbm, size_of::<BITMAP>() as i32, Some(&mut bmp as *mut _ as *mut _)) == 0 {
+        if GetObjectW(
+            hbm,
+            size_of::<BITMAP>() as i32,
+            Some(&mut bmp as *mut _ as *mut _),
+        ) == 0
+        {
             if !icon_info.hbmColor.is_invalid() {
                 let _ = DeleteObject(icon_info.hbmColor);
             }
@@ -501,7 +521,10 @@ fn extract_icon_as_png_data_url(path: &str, show_shortcut_arrow: bool) -> Option
             }
         }
 
-        Some(format!("data:image/png;base64,{}", BASE64.encode(png_bytes)))
+        Some(format!(
+            "data:image/png;base64,{}",
+            BASE64.encode(png_bytes)
+        ))
     }
 }
 
@@ -602,7 +625,10 @@ pub fn extract_file_thumbnail_data_url(path: &str, max_dim: i32) -> Option<Strin
                 let mut writer = encoder.write_header().ok()?;
                 writer.write_image_data(&pixels).ok()?;
             }
-            Some(format!("data:image/png;base64,{}", BASE64.encode(png_bytes)))
+            Some(format!(
+                "data:image/png;base64,{}",
+                BASE64.encode(png_bytes)
+            ))
         })();
 
         if com_inited {
@@ -639,7 +665,9 @@ pub fn set_windows_auto_start(enabled: bool) -> Result<(), String> {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let exe_val = format!("\"{}\"", exe.to_string_lossy());
             let status = std::process::Command::new("reg.exe")
-                .args(["add", run_key, "/v", value_name, "/t", "REG_SZ", "/d", &exe_val, "/f"])
+                .args([
+                    "add", run_key, "/v", value_name, "/t", "REG_SZ", "/d", &exe_val, "/f",
+                ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .map_err(|e| format!("写入开机自启失败: {}", e))?;
@@ -663,9 +691,11 @@ pub fn set_windows_auto_start(enabled: bool) -> Result<(), String> {
 
 pub fn init_fs_watcher(app: AppHandle, state: &FsWatcherState, extra_dirs: Vec<PathBuf>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    let Ok(mut watcher) = notify::recommended_watcher(move |res| {
+    let Ok(mut watcher) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
-            let _ = tx.send(event);
+            if !matches!(event.kind, notify::EventKind::Access(_)) {
+                let _ = tx.send(());
+            }
         }
     }) else {
         return;
@@ -685,17 +715,21 @@ pub fn init_fs_watcher(app: AppHandle, state: &FsWatcherState, extra_dirs: Vec<P
         let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
     }
 
+    let vault = vault_root(&app);
+    if watcher.watch(&vault, RecursiveMode::Recursive).is_ok() {
+        dirs_to_watch.insert(vault);
+    }
     *state.watched_dirs.lock().unwrap_or_else(|e| e.into_inner()) = dirs_to_watch;
     *state.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(watcher);
 
     std::thread::spawn(move || {
-        let mut last_emit = Instant::now() - Duration::from_secs(5);
         while rx.recv().is_ok() {
-            // Debounce rapid filesystem events (e.g. browser downloads)
-            if last_emit.elapsed() >= Duration::from_millis(450) {
-                last_emit = Instant::now();
-                let _ = app.emit("desktop-fs-changed", ());
-            }
+            let started = Instant::now();
+            // Refresh after the last event, with a bound for continuous writes.
+            while started.elapsed() < Duration::from_millis(800)
+                && rx.recv_timeout(Duration::from_millis(180)).is_ok()
+            {}
+            let _ = app.emit("desktop-fs-changed", ());
         }
     });
 }
@@ -708,7 +742,12 @@ pub fn watch_extra_dir(state: &FsWatcherState, dir: &Path) {
     if dirs_guard.contains(dir) {
         return;
     }
-    if let Some(watcher) = state.watcher.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(watcher) = state
+        .watcher
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
         if watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
             dirs_guard.insert(dir.to_path_buf());
         }
@@ -724,8 +763,6 @@ pub fn vault_root(app: &AppHandle) -> PathBuf {
     let _ = fs::create_dir_all(&dir);
     dir
 }
-
-static VAULT_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn is_valid_single_folder_name(name: &str) -> bool {
     let trimmed = name.trim();
@@ -745,17 +782,25 @@ fn is_valid_single_folder_name(name: &str) -> bool {
 fn sanitize_vault_folder_name(title: &str, fallback_id: &str) -> String {
     const INVALID_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
     const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
 
     let clean = |raw: &str| -> String {
         let replaced: String = raw
             .trim()
             .chars()
-            .map(|c| if INVALID_CHARS.contains(&c) || c.is_control() { '_' } else { c })
+            .map(|c| {
+                if INVALID_CHARS.contains(&c) || c.is_control() {
+                    '_'
+                } else {
+                    c
+                }
+            })
             .collect();
-        let trimmed = replaced.trim_matches(|c: char| c == ' ' || c == '.').to_string();
+        let trimmed = replaced
+            .trim_matches(|c: char| c == ' ' || c == '.')
+            .to_string();
         if trimmed.is_empty()
             || trimmed == "."
             || trimmed == ".."
@@ -791,6 +836,23 @@ fn allocate_unique_vault_folder_name(
         idx += 1;
     }
     candidate
+}
+
+// Reserve an exclusive directory, including for two operations in the same clock tick.
+fn reserve_slot(parent: &Path) -> Result<PathBuf, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    for offset in 0..1024 {
+        let path = parent.join(format!("slot-{}", stamp + offset));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("创建独立收纳目录失败，{}", err)),
+        }
+    }
+    Err("无法分配独立收纳目录".into())
 }
 
 fn resolve_vault_target_dir(vault_dir: &Path, fence_folder: Option<&str>) -> PathBuf {
@@ -868,18 +930,7 @@ pub fn ensure_fence_vault_dir(
     ensure_fence_vault_dir_with_root(&vault, owner_id, title, existing_folder, &used)
 }
 
-pub fn open_fence_vault_dir(
-    app: &AppHandle,
-    owner_id: &str,
-    title: &str,
-    existing_folder: Option<&str>,
-) -> Result<(String, String), String> {
-    let folder_name = ensure_fence_vault_dir(app, owner_id, title, existing_folder)?;
-    let full_path = vault_root(app).join(&folder_name);
-    let full_str = full_path.to_string_lossy().to_string();
-    open_shell_item(&full_str)?;
-    Ok((folder_name, full_str))
-}
+pub mod directory;
 
 fn rename_fence_vault_dir_with_root(
     vault_dir: &Path,
@@ -1037,41 +1088,20 @@ fn sync_fences_vault_dirs_with_root(
                 let Some(file_name) = src.file_name() else {
                     continue;
                 };
-                let file_name_str = file_name.to_string_lossy();
-                let direct_dest = target_dir.join(file_name);
-                let use_direct = !direct_dest.exists() && !file_name_str.starts_with("slot-");
-                let (dest, created_slot): (PathBuf, Option<PathBuf>) = if use_direct {
-                    (direct_dest, None)
-                } else {
-                    let stamp = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    let slot_dir = target_dir.join(format!("slot-{}", stamp));
-                    if fs::create_dir_all(&slot_dir).is_err() {
-                        continue;
-                    }
-                    (slot_dir.join(file_name), Some(slot_dir))
+                let Ok(slot) = reserve_slot(&target_dir) else {
+                    continue;
                 };
-
+                let dest = slot.join(file_name);
                 match fs::rename(&src, &dest) {
                     Ok(()) => {
-                        if let Some(old_parent) = src.parent() {
-                            if old_parent
-                                .file_name()
-                                .map(|n| n.to_string_lossy().starts_with("slot-"))
-                                .unwrap_or(false)
-                            {
-                                let _ = fs::remove_dir(old_parent);
-                            }
+                        if let Some(old_parent) = src.parent().filter(|p| is_internal_slot(p)) {
+                            let _ = fs::remove_dir(old_parent);
                         }
                         *item_path = dest.to_string_lossy().to_string();
                         changed = true;
                     }
                     Err(_) => {
-                        if let Some(slot_dir) = created_slot {
-                            let _ = fs::remove_dir(&slot_dir);
-                        }
+                        let _ = fs::remove_dir(&slot);
                     }
                 }
             }
@@ -1087,15 +1117,8 @@ fn sync_fences_vault_dirs_with_root(
 }
 
 pub fn sync_fence_vault_dirs(app: &AppHandle) -> Result<crate::rules::AppConfig, String> {
-    let lock = VAULT_SYNC_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().map_err(|_| "获取收纳仓同步锁失败".to_string())?;
-    let mut cfg = crate::rules::load_config(app);
     let vault = vault_root(app);
-    if sync_fences_vault_dirs_with_root(&mut cfg, &vault) {
-        crate::rules::save_config(app, &cfg)?;
-        let _ = app.emit("config-updated", &cfg);
-    }
-    Ok(cfg)
+    crate::rules::update_config(app, |cfg| Ok(sync_fences_vault_dirs_with_root(cfg, &vault)))
 }
 
 #[cfg(windows)]
@@ -1118,11 +1141,7 @@ fn set_path_hidden_attr(path: &Path, hidden: bool) -> bool {
         if attrs == INVALID_FILE_ATTRIBUTES {
             return false;
         }
-        let new_attrs = if hidden {
-            attrs | mask
-        } else {
-            attrs & !mask
-        };
+        let new_attrs = if hidden { attrs | mask } else { attrs & !mask };
         if SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(new_attrs)).is_ok() {
             notify_shell_path_change(path, path.is_dir(), !hidden);
             return true;
@@ -1180,9 +1199,7 @@ fn stash_desktop_file_with_dirs(
         return Err(format!("文件不存在或已被移动: {}", raw_path));
     }
 
-    let vault_lower = vault_dir.to_string_lossy().to_lowercase();
-    let src_lower = src.to_string_lossy().to_lowercase();
-    if src_lower.starts_with(&vault_lower) {
+    if src.starts_with(vault_dir) {
         return Ok(raw_path.to_string());
     }
 
@@ -1192,7 +1209,8 @@ fn stash_desktop_file_with_dirs(
         .map(|p| {
             let p_str = p.to_string_lossy();
             p_str.eq_ignore_ascii_case(&user_desktop.to_string_lossy())
-                || p_str.eq_ignore_ascii_case(&public_desktop.to_string_lossy())
+                || (!isolated_dev()
+                    && p_str.eq_ignore_ascii_case(&public_desktop.to_string_lossy()))
         })
         .unwrap_or(false);
 
@@ -1207,22 +1225,8 @@ fn stash_desktop_file_with_dirs(
     let is_dir = src.is_dir();
     fs::create_dir_all(vault_dir).map_err(|e| format!("创建收纳目录失败: {}", e))?;
 
-    let file_name_str = file_name.to_string_lossy();
-    let direct_dest = vault_dir.join(file_name);
-    let use_direct = !direct_dest.exists() && !file_name_str.starts_with("slot-");
-
-    let (dest, created_slot): (PathBuf, Option<PathBuf>) = if use_direct {
-        (direct_dest, None)
-    } else {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let slot_dir = vault_dir.join(format!("slot-{}", stamp));
-        fs::create_dir_all(&slot_dir).map_err(|e| format!("创建收纳目录失败: {}", e))?;
-        (slot_dir.join(file_name), Some(slot_dir))
-    };
-
+    let slot = reserve_slot(vault_dir)?;
+    let dest = slot.join(file_name);
     match fs::rename(&src, &dest) {
         Ok(()) => {
             notify_shell_path_change(&src, is_dir, false);
@@ -1231,11 +1235,12 @@ fn stash_desktop_file_with_dirs(
         Err(_) => {
             // Folder/file is likely locked by another running app (e.g. Explorer/VSCode/WPS).
             // Clean up empty slot (if created) and hide it on the Desktop via FILE_ATTRIBUTE_HIDDEN instead.
-            if let Some(slot_dir) = created_slot {
-                let _ = fs::remove_dir(&slot_dir);
+            let _ = fs::remove_dir(&slot);
+            if set_path_hidden_attr(&src, true) {
+                Ok(raw_path.to_string())
+            } else {
+                Err(format!("无法移动或隐藏文件 {}", raw_path))
             }
-            let _ = set_path_hidden_attr(&src, true);
-            Ok(raw_path.to_string())
         }
     }
 }
@@ -1247,7 +1252,7 @@ pub fn stash_desktop_file(
     raw_path: &str,
     fence_folder: Option<&str>,
 ) -> Result<String, String> {
-    let Some(user_desktop) = dirs::desktop_dir() else {
+    let Some(user_desktop) = desktop_dir() else {
         let src = PathBuf::from(raw_path);
         if !src.exists() {
             return Err(format!("文件不存在: {}", raw_path));
@@ -1265,12 +1270,10 @@ fn restore_to_desktop_with_dirs(
     vault_dir: &Path,
 ) -> Result<String, String> {
     let src = PathBuf::from(raw_path);
-    let vault_lower = vault_dir.to_string_lossy().to_lowercase();
-    let src_lower = src.to_string_lossy().to_lowercase();
-    if !src.exists() {
-        return Ok(raw_path.to_string());
+    if !src.try_exists().map_err(|e| e.to_string())? {
+        return Err(format!("原路径不存在，请检查文件是否已移动 {}", raw_path));
     }
-    if !src_lower.starts_with(&vault_lower) {
+    if !src.starts_with(vault_dir) {
         // If it was hidden in-place on Desktop (fallback for locked items), unhide it
         let public_desktop = Path::new(r"C:\Users\Public\Desktop");
         let is_on_desktop = src
@@ -1278,54 +1281,28 @@ fn restore_to_desktop_with_dirs(
             .map(|p| {
                 let p_str = p.to_string_lossy();
                 p_str.eq_ignore_ascii_case(&user_desktop.to_string_lossy())
-                    || p_str.eq_ignore_ascii_case(&public_desktop.to_string_lossy())
+                    || (!isolated_dev()
+                        && p_str.eq_ignore_ascii_case(&public_desktop.to_string_lossy()))
             })
             .unwrap_or(false);
-        if is_on_desktop {
-            let _ = set_path_hidden_attr(&src, false);
+        #[cfg(windows)]
+        if is_on_desktop && !set_path_hidden_attr(&src, false) {
+            return Err(format!("解除隐藏失败 {}", raw_path));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = is_on_desktop;
         }
         return Ok(raw_path.to_string());
     }
 
-    let is_dir = src.is_dir();
-    let file_name = src
-        .file_name()
-        .ok_or_else(|| "无效文件名".to_string())?
-        .to_string_lossy()
-        .to_string();
-
-    let mut dest = user_desktop.join(&file_name);
-    if dest.exists() {
-        let stem = src
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| file_name.clone());
-        let ext = src
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        let mut idx = 1;
-        while dest.exists() {
-            dest = user_desktop.join(format!("{} ({}){}", stem, idx, ext));
-            idx += 1;
-        }
-    }
-
-    fs::rename(&src, &dest).map_err(|e| format!("还原到桌面失败: {}", e))?;
-    notify_shell_path_change(&dest, is_dir, true);
-
+    let dest = move_item_to_folder_inner(raw_path, &user_desktop.to_string_lossy(), None)?;
     if let Some(parent) = src.parent() {
-        let parent_lower = parent.to_string_lossy().to_lowercase();
-        let is_slot_dir = parent
-            .file_name()
-            .map(|n| n.to_string_lossy().starts_with("slot-"))
-            .unwrap_or(false);
-        if is_slot_dir && parent_lower.starts_with(&vault_lower) && parent != vault_dir {
+        if is_internal_slot(parent) && parent != vault_dir {
             let _ = fs::remove_dir(parent);
         }
     }
-
-    Ok(dest.to_string_lossy().to_string())
+    Ok(dest)
 }
 
 pub fn get_cursor_screen_pos() -> Option<(i32, i32)> {
@@ -1347,6 +1324,9 @@ pub fn get_cursor_screen_pos() -> Option<(i32, i32)> {
 
 #[cfg(windows)]
 fn position_desktop_icons_at_point(dest_paths: Vec<PathBuf>, drop_x: i32, drop_y: i32) {
+    if isolated_dev() {
+        return;
+    }
     if dest_paths.is_empty() {
         return;
     }
@@ -1362,7 +1342,7 @@ fn position_desktop_icons_at_point(dest_paths: Vec<PathBuf>, drop_x: i32, drop_y
         };
         use windows::Win32::UI::Shell::Common::ITEMIDLIST;
         use windows::Win32::UI::Shell::{
-            IFolderView, IShellBrowser, IShellWindows, ILFindLastID, SHParseDisplayName,
+            IFolderView, ILFindLastID, IShellBrowser, IShellWindows, SHParseDisplayName,
             SID_STopLevelBrowser, ShellWindows, CSIDL_DESKTOP, SVSI_POSITIONITEM, SWC_DESKTOP,
             SWFO_NEEDDISPATCH,
         };
@@ -1375,7 +1355,13 @@ fn position_desktop_icons_at_point(dest_paths: Vec<PathBuf>, drop_x: i32, drop_y
             let mut work_top = 0i32;
             let mut work_right = 1920i32;
             let mut work_bottom = 1040i32;
-            let hmon = MonitorFromPoint(POINT { x: drop_x, y: drop_y }, MONITOR_DEFAULTTONEAREST);
+            let hmon = MonitorFromPoint(
+                POINT {
+                    x: drop_x,
+                    y: drop_y,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
             if !hmon.is_invalid() {
                 let mut mi = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1473,8 +1459,10 @@ fn position_desktop_icons_at_point(dest_paths: Vec<PathBuf>, drop_x: i32, drop_y
                     let col = (idx as i32) / rows_per_col;
                     let row = (idx as i32) % rows_per_col;
                     let pt = POINT {
-                        x: (base_x + col * step_x).clamp(work_left, (work_right - step_x).max(work_left)),
-                        y: (base_y + row * step_y).clamp(work_top, (work_bottom - step_y).max(work_top)),
+                        x: (base_x + col * step_x)
+                            .clamp(work_left, (work_right - step_x).max(work_left)),
+                        y: (base_y + row * step_y)
+                            .clamp(work_top, (work_bottom - step_y).max(work_top)),
                     };
 
                     let mut positioned = false;
@@ -1536,7 +1524,7 @@ pub fn restore_to_desktop(
     #[cfg(not(windows))]
     let _ = at_cursor;
 
-    let user_desktop = dirs::desktop_dir().ok_or_else(|| "无法获取用户桌面路径".to_string())?;
+    let user_desktop = desktop_dir().ok_or_else(|| "无法获取用户桌面路径".to_string())?;
     let restored = restore_to_desktop_with_dirs(raw_path, &user_desktop, &vault_root(app))?;
 
     #[cfg(windows)]
@@ -1547,90 +1535,16 @@ pub fn restore_to_desktop(
     Ok(restored)
 }
 
-/// Core testable restore-all logic: restores flat files/folders in `vault_dir`,
-/// items inside per-fence vault folders, as well as legacy/conflict items nested inside `slot-*` subdirectories.
-fn restore_all_vault_files_with_dirs(
-    user_desktop: &Path,
-    vault_dir: &Path,
-    fence_folders: &[String],
-) -> Result<usize, String> {
-    let mut restored_count = 0usize;
-    let fence_folder_set: HashSet<String> = fence_folders
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let Ok(entries) = fs::read_dir(vault_dir) else {
-        return Ok(0);
-    };
-    for entry in entries.flatten() {
-        let entry_path = entry.path();
-        let entry_name = entry.file_name().to_string_lossy().to_string();
-        let is_slot_dir = entry_path.is_dir() && entry_name.starts_with("slot-");
-        let is_fence_dir =
-            entry_path.is_dir() && fence_folder_set.contains(&entry_name.to_lowercase());
-
-        if is_slot_dir {
-            if let Ok(files) = fs::read_dir(&entry_path) {
-                for file_entry in files.flatten() {
-                    let file_str = file_entry.path().to_string_lossy().to_string();
-                    if restore_to_desktop_with_dirs(&file_str, user_desktop, vault_dir).is_ok() {
-                        restored_count += 1;
-                    }
-                }
-            }
-            let _ = fs::remove_dir(&entry_path);
-        } else if is_fence_dir {
-            if let Ok(children) = fs::read_dir(&entry_path) {
-                for child in children.flatten() {
-                    let child_path = child.path();
-                    let child_is_slot = child_path.is_dir()
-                        && child.file_name().to_string_lossy().starts_with("slot-");
-                    if child_is_slot {
-                        if let Ok(slot_files) = fs::read_dir(&child_path) {
-                            for slot_entry in slot_files.flatten() {
-                                let file_str = slot_entry.path().to_string_lossy().to_string();
-                                if restore_to_desktop_with_dirs(&file_str, user_desktop, vault_dir)
-                                    .is_ok()
-                                {
-                                    restored_count += 1;
-                                }
-                            }
-                        }
-                        let _ = fs::remove_dir(&child_path);
-                    } else {
-                        let file_str = child_path.to_string_lossy().to_string();
-                        if restore_to_desktop_with_dirs(&file_str, user_desktop, vault_dir).is_ok()
-                        {
-                            restored_count += 1;
-                        }
-                    }
-                }
-            }
-        } else {
-            let file_str = entry_path.to_string_lossy().to_string();
-            if restore_to_desktop_with_dirs(&file_str, user_desktop, vault_dir).is_ok() {
-                restored_count += 1;
-            }
-        }
-    }
-    Ok(restored_count)
-}
-
-/// Restore EVERY file/folder currently sitting in the vault back to the user's Desktop.
-pub fn restore_all_vault_files(app: &AppHandle) -> Result<usize, String> {
-    let user_desktop = dirs::desktop_dir().ok_or_else(|| "无法获取用户桌面路径".to_string())?;
-    let cfg = crate::rules::load_config(app);
-    let fence_folders = collect_used_vault_folders(&cfg, None);
-    restore_all_vault_files_with_dirs(&user_desktop, &vault_root(app), &fence_folders)
-}
+pub mod recovery;
+use recovery::is_internal_slot;
+#[cfg(test)]
+use recovery::restore_all_vault_files_with_dirs;
 
 /// Move a file or folder to the Windows Recycle Bin (safe delete).
 pub fn delete_to_recycle_bin(raw_path: &str) -> Result<(), String> {
     let target = PathBuf::from(raw_path);
-    if !target.exists() {
-        return Ok(());
+    if !target.try_exists().map_err(|e| e.to_string())? {
+        return Err("文件已被移走或不存在，请刷新后重试".into());
     }
 
     #[cfg(windows)]
@@ -1654,46 +1568,23 @@ pub fn delete_to_recycle_bin(raw_path: &str) -> Result<(), String> {
         };
 
         let code = unsafe { SHFileOperationW(&mut op) };
-        if code != 0 {
-            return Err(format!("移入回收站失败，错误码: {}", code));
+        if code != 0 || op.fAnyOperationsAborted.as_bool() {
+            return Err(format!("移入回收站失败或已取消，错误码 {}", code));
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        if target.is_dir() {
-            fs::remove_dir_all(target).map_err(|e| e.to_string())
-        } else {
-            fs::remove_file(target).map_err(|e| e.to_string())
-        }
+        trash::delete(target).map_err(|e| format!("移入废纸篓失败，{}", e))
     }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err("当前系统不支持回收站，已取消删除".into())
 }
 
-fn calc_total_size(path: &Path) -> u64 {
-    if path.is_file() {
-        return fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    }
-    let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                total = total.saturating_add(calc_total_size(&p));
-            } else {
-                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
-            }
-        }
-    }
-    total
-}
+mod transfer;
+use transfer::{manifest, verified_move};
 
-fn emit_move_progress(
-    app: Option<&AppHandle>,
-    name: &str,
-    copied: u64,
-    total: u64,
-    done: bool,
-) {
+fn emit_move_progress(app: Option<&AppHandle>, name: &str, copied: u64, total: u64, done: bool) {
     if let Some(app_handle) = app {
         let percent = if done {
             100.0
@@ -1726,7 +1617,7 @@ fn copy_file_with_progress(
 ) -> Result<(), String> {
     use std::io::{Read, Write};
     let mut reader = fs::File::open(src).map_err(|e| format!("打开源文件失败: {}", e))?;
-    let mut writer = fs::File::create(dst).map_err(|e| format!("创建目标文件失败: {}", e))?;
+    let mut writer = fs::File::create_new(dst).map_err(|e| format!("创建目标文件失败: {}", e))?;
     let mut buf = vec![0u8; 1024 * 1024]; // 1MB streaming buffer
 
     loop {
@@ -1745,7 +1636,7 @@ fn copy_file_with_progress(
             emit_move_progress(app, item_name, *copied, total, false);
         }
     }
-    Ok(())
+    writer.sync_all().map_err(|e| e.to_string())
 }
 
 fn copy_dir_recursive_with_progress(
@@ -1757,10 +1648,12 @@ fn copy_dir_recursive_with_progress(
     app: Option<&AppHandle>,
     last_emit: &mut Instant,
 ) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("创建目标目录失败: {}", e))?;
+    fs::create_dir(dst).map_err(|e| format!("创建目标目录失败: {}", e))?;
     let entries = fs::read_dir(src).map_err(|e| format!("读取源目录失败: {}", e))?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取目录项失败，{}", e))?;
         let entry_path = entry.path();
+        transfer::checked_metadata(&entry_path)?;
         let target_path = dst.join(entry.file_name());
         if entry_path.is_dir() {
             copy_dir_recursive_with_progress(
@@ -1875,47 +1768,11 @@ fn move_item_to_folder_inner(
     let dest_path = unique_path_in_dir(&dst_dir, file_name);
 
     // Same-volume fast atomic rename; fallback to streaming cross-volume copy + remove with progress
-    if fs::rename(&src, &dest_path).is_err() {
-        let total_bytes = calc_total_size(&src);
-        let mut copied_bytes = 0u64;
-        let mut last_emit = Instant::now();
-        emit_move_progress(app, &display_name, 0, total_bytes, false);
-
-        let copy_res = if is_dir {
-            copy_dir_recursive_with_progress(
-                &src,
-                &dest_path,
-                &mut copied_bytes,
-                total_bytes,
-                &display_name,
-                app,
-                &mut last_emit,
-            )
-        } else {
-            copy_file_with_progress(
-                &src,
-                &dest_path,
-                &mut copied_bytes,
-                total_bytes,
-                &display_name,
-                app,
-                &mut last_emit,
-            )
-        };
-
-        if let Err(err) = copy_res {
-            emit_move_progress(app, &display_name, copied_bytes, total_bytes, true);
-            return Err(err);
+    if let Err(error) = fs::rename(&src, &dest_path) {
+        if error.kind() != std::io::ErrorKind::CrossesDevices {
+            return Err(format!("无法移动 {}，{}", src.display(), error));
         }
-
-        let remove_res = if is_dir {
-            fs::remove_dir_all(&src).map_err(|e| format!("清理原文件夹失败: {}", e))
-        } else {
-            fs::remove_file(&src).map_err(|e| format!("清理原文件失败: {}", e))
-        };
-
-        emit_move_progress(app, &display_name, total_bytes, total_bytes, true);
-        remove_res?;
+        verified_move(&src, &dest_path, &display_name, app)?;
     }
 
     let _ = set_path_hidden_attr(&dest_path, false);
@@ -1940,7 +1797,7 @@ pub fn move_item_to_desktop(
     #[cfg(not(windows))]
     let _ = at_cursor;
 
-    let user_desktop = dirs::desktop_dir().ok_or_else(|| "无法获取用户桌面路径".to_string())?;
+    let user_desktop = desktop_dir().ok_or_else(|| "无法获取用户桌面路径".to_string())?;
     let moved = move_item_to_folder_inner(raw_path, &user_desktop.to_string_lossy(), Some(app))?;
 
     #[cfg(windows)]
@@ -1959,26 +1816,19 @@ pub fn move_item_to_vault(
     let vault = vault_root(app);
     let target = resolve_vault_target_dir(&vault, fence_folder);
     let src = PathBuf::from(raw_path);
-    if let Some(parent) = src.parent() {
-        if parent
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&target.to_string_lossy())
-        {
-            return Ok(raw_path.to_string());
-        }
+    let old_parent = src.parent();
+    if old_parent == Some(target.as_path())
+        || old_parent.is_some_and(|p| is_internal_slot(p) && p.parent() == Some(target.as_path()))
+    {
+        return Ok(raw_path.to_string());
     }
-    let old_parent = src.parent().map(|p| p.to_path_buf());
-    let moved = move_item_to_folder_inner(raw_path, &target.to_string_lossy(), Some(app))?;
-    if let Some(parent) = old_parent {
-        let vault_lower = vault.to_string_lossy().to_lowercase();
-        let parent_lower = parent.to_string_lossy().to_lowercase();
-        let is_slot_dir = parent
-            .file_name()
-            .map(|n| n.to_string_lossy().starts_with("slot-"))
-            .unwrap_or(false);
-        if is_slot_dir && parent_lower.starts_with(&vault_lower) && parent != vault {
-            let _ = fs::remove_dir(&parent);
-        }
+    let slot = reserve_slot(&target)?;
+    let moved = move_item_to_folder_inner(raw_path, &slot.to_string_lossy(), Some(app))
+        .inspect_err(|_| {
+            let _ = fs::remove_dir(&slot);
+        })?;
+    if let Some(parent) = old_parent.filter(|p| p.starts_with(&vault) && is_internal_slot(p)) {
+        let _ = fs::remove_dir(parent);
     }
     Ok(moved)
 }
@@ -2076,7 +1926,11 @@ pub fn copy_paths_to_clipboard(paths: &[String], cut: bool) -> Result<(), String
                 if let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size_of::<u32>()) {
                     let eptr = GlobalLock(heff) as *mut u32;
                     if !eptr.is_null() {
-                        *eptr = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+                        *eptr = if cut {
+                            DROPEFFECT_MOVE
+                        } else {
+                            DROPEFFECT_COPY
+                        };
                         let _ = GlobalUnlock(heff);
                         let _ = SetClipboardData(fmt, HANDLE(heff.0 as *mut c_void));
                     }
@@ -2470,7 +2324,7 @@ fn copy_item_to_folder_inner(
     let display_name = file_name.to_string_lossy().to_string();
     let dest_path = unique_path_in_dir(&dst_dir, file_name);
 
-    let total_bytes = calc_total_size(&src);
+    let total_bytes = manifest(&src)?.total();
     let mut copied_bytes = 0u64;
     let mut last_emit = Instant::now();
     // Only show progress toast for copies >= 4MB or directories
@@ -2516,7 +2370,7 @@ pub fn paste_files_from_clipboard(
     app: &AppHandle,
     target_dir: Option<&str>,
     fence_folder: Option<&str>,
-) -> Result<(Vec<String>, bool, Vec<String>), String> {
+) -> Result<(Vec<String>, bool, Vec<String>, Vec<String>), String> {
     let payload = read_clipboard_payload()?;
 
     let dest_folder = match target_dir {
@@ -2530,17 +2384,26 @@ pub fn paste_files_from_clipboard(
         ClipboardPayload::Files { sources, is_cut } => {
             let mut pasted_paths = Vec::new();
             let mut moved_sources = Vec::new();
+            let mut failures = vec![];
             for src in sources {
-                if is_cut {
-                    if let Ok(dest) = move_item_to_folder_inner(&src, &dest_folder, Some(app)) {
+                let pasted = if is_cut && target_dir.is_none_or(|d| d.trim().is_empty()) {
+                    move_item_to_vault(app, &src, fence_folder)
+                } else if is_cut {
+                    move_item_to_folder_inner(&src, &dest_folder, Some(app))
+                } else {
+                    copy_item_to_folder_inner(&src, &dest_folder, Some(app))
+                };
+                match pasted {
+                    Ok(dest) => {
                         pasted_paths.push(dest);
-                        moved_sources.push(src);
+                        if is_cut {
+                            moved_sources.push(src);
+                        }
                     }
-                } else if let Ok(dest) = copy_item_to_folder_inner(&src, &dest_folder, Some(app)) {
-                    pasted_paths.push(dest);
+                    Err(err) => failures.push(format!("{}，{}", src, err)),
                 }
             }
-            Ok((pasted_paths, is_cut, moved_sources))
+            Ok((pasted_paths, is_cut, moved_sources, failures))
         }
         ClipboardPayload::PngBytes(png_bytes) => {
             let dir = PathBuf::from(&dest_folder);
@@ -2551,7 +2414,12 @@ pub fn paste_files_from_clipboard(
             let dest = unique_path_in_dir(&dir, std::ffi::OsStr::new(&file_name));
             fs::write(&dest, &png_bytes).map_err(|e| format!("保存剪贴板图片失败: {}", e))?;
             notify_shell_path_change(&dest, false, true);
-            Ok((vec![dest.to_string_lossy().to_string()], false, Vec::new()))
+            Ok((
+                vec![dest.to_string_lossy().to_string()],
+                false,
+                Vec::new(),
+                Vec::new(),
+            ))
         }
         ClipboardPayload::Text(text) => {
             let dir = PathBuf::from(&dest_folder);
@@ -2562,10 +2430,19 @@ pub fn paste_files_from_clipboard(
             let dest = unique_path_in_dir(&dir, std::ffi::OsStr::new(&file_name));
             fs::write(&dest, text.as_bytes()).map_err(|e| format!("保存剪贴板文本失败: {}", e))?;
             notify_shell_path_change(&dest, false, true);
-            Ok((vec![dest.to_string_lossy().to_string()], false, Vec::new()))
+            Ok((
+                vec![dest.to_string_lossy().to_string()],
+                false,
+                Vec::new(),
+                Vec::new(),
+            ))
         }
-        ClipboardPayload::Empty => Ok((Vec::new(), false, Vec::new())),
+        ClipboardPayload::Empty => Ok((Vec::new(), false, Vec::new(), Vec::new())),
     }
+}
+
+fn is_valid_entry_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', ':'])
 }
 
 fn create_new_entry_in_dir(dir: &Path, is_dir: bool, base_name: &str) -> Result<String, String> {
@@ -2576,11 +2453,14 @@ fn create_new_entry_in_dir(dir: &Path, is_dir: bool, base_name: &str) -> Result<
     if trimmed.is_empty() {
         return Err("默认名称不能为空".to_string());
     }
+    if !is_valid_entry_name(trimmed) {
+        return Err("名称必须是单个文件名".into());
+    }
     let dest = unique_path_in_dir(dir, std::ffi::OsStr::new(trimmed));
     if is_dir {
         fs::create_dir(&dest).map_err(|e| format!("新建文件夹失败: {}", e))?;
     } else {
-        fs::write(&dest, b"").map_err(|e| format!("新建文件失败: {}", e))?;
+        fs::File::create_new(&dest).map_err(|e| format!("新建文件失败: {}", e))?;
     }
     notify_shell_path_change(&dest, is_dir, true);
     Ok(dest.to_string_lossy().to_string())
@@ -2709,7 +2589,10 @@ mod tests {
         // First stash succeeds and removes file from desktop
         let stashed = stash_desktop_file_with_dirs(&sample_str, &desktop, &vault).unwrap();
         assert!(!sample.exists(), "Original desktop file should be moved");
-        assert!(Path::new(&stashed).exists(), "Stashed file must exist in vault");
+        assert!(
+            Path::new(&stashed).exists(),
+            "Stashed file must exist in vault"
+        );
 
         // Second stash on already-moved desktop path MUST return Err (prevents duplicate ghost entries)
         let dup_res = stash_desktop_file_with_dirs(&sample_str, &desktop, &vault);
@@ -2717,12 +2600,19 @@ mod tests {
 
         // Restoring moves it back to desktop cleanly
         let restored = restore_to_desktop_with_dirs(&stashed, &desktop, &vault).unwrap();
-        assert!(Path::new(&restored).exists(), "Restored file must exist on desktop");
-        assert!(!Path::new(&stashed).exists(), "Vault file should be moved back");
+        assert!(
+            Path::new(&restored).exists(),
+            "Restored file must exist on desktop"
+        );
+        assert!(
+            !Path::new(&stashed).exists(),
+            "Vault file should be moved back"
+        );
 
         // Test hidden attribute fallback & unhide on restore
         let locked_dir = desktop.join("locked_folder");
         fs::create_dir_all(&locked_dir).unwrap();
+        #[cfg(windows)]
         assert!(set_path_hidden_attr(&locked_dir, true));
         let locked_str = locked_dir.to_string_lossy().to_string();
         let unhidden = restore_to_desktop_with_dirs(&locked_str, &desktop, &vault).unwrap();
@@ -2732,7 +2622,7 @@ mod tests {
     }
 
     #[test]
-    fn test_flat_vault_layout_and_conflict_slot_fallback() {
+    fn test_legacy_flat_layout_and_independent_slots() {
         let base = std::env::temp_dir().join(format!(
             "desktop_fences_flat_test_{}",
             SystemTime::now()
@@ -2745,14 +2635,13 @@ mod tests {
         fs::create_dir_all(&desktop).unwrap();
         fs::create_dir_all(&vault).unwrap();
 
-        // 1. Normal file is stashed flat at vault/report.txt
+        // A legacy flat file and new, identically named files must all survive.
+        fs::write(vault.join("report.txt"), b"v0").unwrap();
         let file1 = desktop.join("report.txt");
         fs::write(&file1, b"v1").unwrap();
         let stashed1 =
             stash_desktop_file_with_dirs(&file1.to_string_lossy(), &desktop, &vault).unwrap();
-        assert_eq!(PathBuf::from(&stashed1), vault.join("report.txt"));
-
-        // 2. Conflicting file with same name falls back to vault/slot-*/report.txt
+        assert!(is_internal_slot(Path::new(&stashed1).parent().unwrap()));
         let file2 = desktop.join("report.txt");
         fs::write(&file2, b"v2").unwrap();
         let stashed2 =
@@ -2767,17 +2656,20 @@ mod tests {
             .to_string_lossy()
             .starts_with("slot-"));
 
-        // 3. Normal folder is stashed flat at vault/MyProject (preserving inner files)
+        assert_ne!(stashed1, stashed2);
+        assert_eq!(fs::read(&stashed1).unwrap(), b"v1");
+        assert_eq!(fs::read(&stashed2).unwrap(), b"v2");
         let folder = desktop.join("MyProject");
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("readme.md"), b"doc").unwrap();
         let stashed_dir =
             stash_desktop_file_with_dirs(&folder.to_string_lossy(), &desktop, &vault).unwrap();
-        assert_eq!(PathBuf::from(&stashed_dir), vault.join("MyProject"));
+        assert!(is_internal_slot(Path::new(&stashed_dir).parent().unwrap()));
 
         // 4. restore_all restores flat file, conflict file, and flat folder intact (without unpacking folder!)
         let count = restore_all_vault_files_with_dirs(&desktop, &vault, &[]).unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
+        assert!(desktop.join("report (2).txt").exists());
         assert!(desktop.join("MyProject").join("readme.md").exists());
         assert!(desktop.join("report.txt").exists());
         assert!(desktop.join("report (1).txt").exists());
@@ -2857,7 +2749,9 @@ mod tests {
         // 3. Guard against moving a folder into itself or its child
         let nested = dst_dir.join("sub");
         fs::create_dir_all(&nested).unwrap();
-        assert!(move_item_to_folder(&dst_dir.to_string_lossy(), &nested.to_string_lossy()).is_err());
+        assert!(
+            move_item_to_folder(&dst_dir.to_string_lossy(), &nested.to_string_lossy()).is_err()
+        );
 
         // 4. Create new folder & file with automatic deduplication
         let nf1 = create_new_entry_in_dir(&dst_dir, true, "新建文件夹").unwrap();
@@ -2974,9 +2868,14 @@ mod tests {
             cfg.fences[1].tabs[0].vault_folder.as_deref(),
             Some("文件 (2)")
         );
-        assert!(vault.join("文件").join("notes.txt").exists());
-        assert!(vault.join("不常用文件").join("dup.txt").exists());
-        assert!(!legacy_slot.exists(), "Empty legacy slot-* dir should be removed");
+        let notes = PathBuf::from(&cfg.fences[0].tabs[0].item_paths[0]);
+        let dup = PathBuf::from(&cfg.fences[0].tabs[1].item_paths[0]);
+        assert!(notes.exists() && notes.starts_with(vault.join("文件")));
+        assert!(dup.exists() && dup.starts_with(vault.join("不常用文件")));
+        assert!(
+            !legacy_slot.exists(),
+            "Empty legacy slot-* dir should be removed"
+        );
 
         // 2. Rename tab folder cleanly
         let renamed = rename_fence_vault_dir_with_root(
@@ -2987,10 +2886,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(renamed.0, "工作_资料_");
-        assert!(vault.join("工作_资料_").join("notes.txt").exists());
+        assert!(is_internal_slot(notes.parent().unwrap()));
 
         // 3. Restoring a single file does NOT delete the tab's own vault folder
-        let notes_in_fence = vault.join("工作_资料_").join("notes.txt");
+        let notes_in_fence = vault
+            .join("工作_资料_")
+            .join(notes.strip_prefix(vault.join("文件")).unwrap());
         let restored =
             restore_to_desktop_with_dirs(&notes_in_fence.to_string_lossy(), &desktop, &vault)
                 .unwrap();
@@ -3025,7 +2926,7 @@ mod tests {
         dib[8..12].copy_from_slice(&1i32.to_le_bytes()); // biHeight
         dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
         dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
-        // Pixel 0: pure red in BGRA (0, 0, 255, 0)
+                                                           // Pixel 0: pure red in BGRA (0, 0, 255, 0)
         dib[40..44].copy_from_slice(&[0, 0, 255, 0]);
         // Pixel 1: pure blue in BGRA (255, 0, 0, 0)
         dib[44..48].copy_from_slice(&[255, 0, 0, 0]);

@@ -1,10 +1,12 @@
 {
   "name": "deskbox",
   "private": true,
-  "version": "1.9.0",
+  "version": "1.9.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:isolated": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-isolated.ps1",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "dev:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-local.ps1",
     "build": "tsc && vite build",
     "preview": "vite preview",

@@ -73,6 +73,7 @@ interface FenceModalProps {
   systemTheme: ResolvedTheme;
   itemsByTab: Record<string, DesktopItem[]>;
   onClose: () => void;
+  onDissolveTab: (fenceId: string, tabId: string) => void;
   onUpdateFence: (updated: Fence) => void;
   onChangeIconSize: (fenceId: string, size: number) => void;
   onOpenItem: (path: string) => void;
@@ -90,18 +91,18 @@ interface FenceModalProps {
     targetFenceId: string,
     targetTabId: string,
     fromSubfolder: boolean
-  ) => Promise<void>;
+  ) => Promise<number>;
   onRestoreItemsToDesktop: (
     items: DesktopItem[],
     fenceId: string,
     tabId: string
-  ) => Promise<void>;
+  ) => Promise<number>;
   onDeleteItems: (
     items: DesktopItem[],
     fenceId: string,
     tab: FenceTab,
     isSubfolder: boolean
-  ) => Promise<void>;
+  ) => Promise<number>;
   onContextMenuItem: (
     item: DesktopItem,
     fenceId: string,
@@ -127,6 +128,7 @@ export const FenceModal: React.FC<FenceModalProps> = ({
   systemTheme,
   itemsByTab,
   onClose,
+  onDissolveTab,
   onUpdateFence,
   onChangeIconSize,
   onOpenItem,
@@ -404,26 +406,6 @@ export const FenceModal: React.FC<FenceModalProps> = ({
     });
   };
 
-  const handleCloseTab = (tabId: string) => {
-    if (fence.tabs.length <= 1) return;
-    const closingTab = fence.tabs.find((t) => t.id === tabId);
-    const remaining = fence.tabs.filter((t) => t.id !== tabId);
-    if (closingTab && !closingTab.mapped_path && closingTab.item_paths.length > 0) {
-      const fallback = remaining.find((t) => !t.mapped_path);
-      if (fallback) {
-        fallback.item_paths = Array.from(
-          new Set([...fallback.item_paths, ...closingTab.item_paths])
-        );
-      }
-    }
-    onUpdateFence({
-      ...fence,
-      tabs: remaining,
-      active_tab_id:
-        fence.active_tab_id === tabId ? remaining[0].id : fence.active_tab_id,
-    });
-  };
-
   const commitTabRename = () => {
     if (!editingTabId) return;
     const trimmed = editingTabTitle.trim();
@@ -681,7 +663,7 @@ export const FenceModal: React.FC<FenceModalProps> = ({
     if (!activeTab || items.length === 0) return;
     setShowMoveMenu(false);
     setSingleMoveItem(null);
-    await onMoveItemsToTarget(
+    const succeeded = await onMoveItemsToTarget(
       items,
       fence.id,
       activeTab,
@@ -693,23 +675,26 @@ export const FenceModal: React.FC<FenceModalProps> = ({
     if (isBrowsingSubfolder && currentBrowseFolder) {
       await loadBrowseFolder(currentBrowseFolder.path);
     }
+    if (succeeded !== items.length) return showToast("移动成功 " + succeeded + " 项，失败 " + (items.length - succeeded) + " 项");
     showToast(`已移动 ${items.length} 项到「${target.tabTitle}」`);
   };
 
   const handleExecuteRestore = async (items: DesktopItem[]) => {
     if (!activeTab || isMappedOrSubfolder || items.length === 0) return;
-    await onRestoreItemsToDesktop(items, fence.id, activeTab.id);
+    const succeeded = await onRestoreItemsToDesktop(items, fence.id, activeTab.id);
     setSelectedPaths([]);
+    if (succeeded !== items.length) return showToast("成功 " + succeeded + " 项，失败 " + (items.length - succeeded) + " 项");
     showToast(`已将 ${items.length} 项移回桌面`);
   };
 
   const handleExecuteDelete = async (items: DesktopItem[]) => {
     if (!activeTab || items.length === 0) return;
-    await onDeleteItems(items, fence.id, activeTab, isBrowsingSubfolder);
+    const succeeded = await onDeleteItems(items, fence.id, activeTab, isBrowsingSubfolder);
     setSelectedPaths([]);
     if (isBrowsingSubfolder && currentBrowseFolder) {
       await loadBrowseFolder(currentBrowseFolder.path);
     }
+    if (succeeded !== items.length) return showToast("成功 " + succeeded + " 项，失败 " + (items.length - succeeded) + " 项");
     showToast(`已将 ${items.length} 项移入回收站`);
   };
 
@@ -843,10 +828,10 @@ export const FenceModal: React.FC<FenceModalProps> = ({
                   {fence.tabs.length > 1 && (
                     <button
                       className="tab-close-btn"
-                      title="关闭标签"
+                      title="解散标签并还原收纳的文件"
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleCloseTab(tab.id);
+                        onDissolveTab(fence.id, tab.id);
                       }}
                     >
                       ×

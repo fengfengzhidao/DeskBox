@@ -145,6 +145,7 @@ export interface SearchResponse {
 }
 
 export interface AppConfig {
+  revision?: number;
   schema_version: number;
   fences: Fence[];
   rules: OrganizeRule[];

@@ -1,3 +1,5 @@
+import { restoreGroup } from "./utils/fileOperations";
+import { useConfig } from "./utils/useConfig";
 import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -152,7 +154,7 @@ const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
 );
 
 export const SettingsApp: React.FC = () => {
-  const [config, setConfig] = useState<AppConfig | null>(null);
+  const { config, acceptConfig, persistConfig, saving } = useConfig();
   const [activeNav, setActiveNav] = useState<NavKey>("fences");
   const [newFenceTitle, setNewFenceTitle] = useState("");
   const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -217,11 +219,6 @@ export const SettingsApp: React.FC = () => {
     };
   }, [resolvedTheme]);
 
-  const persistConfig = useCallback((next: AppConfig) => {
-    setConfig(next);
-    invoke("save_app_config", { config: next }).catch(console.error);
-  }, []);
-
   const handleCheckUpdate = useCallback(async (silent = false) => {
     setCheckingUpdate(true);
     if (!silent) {
@@ -259,7 +256,7 @@ export const SettingsApp: React.FC = () => {
   useEffect(() => {
     document.body.classList.add("settings-mode");
     invoke<AppConfig>("load_app_config").then((cfg) => {
-      setConfig(cfg);
+      acceptConfig(cfg);
       setProxyUrlDraft(cfg.proxy_url ?? "");
     });
     invoke<SearchIndexStatus>("get_search_index_status")
@@ -270,7 +267,7 @@ export const SettingsApp: React.FC = () => {
       .catch(console.error);
 
     const unlistenPromise = listen<AppConfig>("config-updated", (event) => {
-      setConfig(event.payload);
+      acceptConfig(event.payload);
     });
 
     const unlistenSearchIndex = listen<SearchIndexStatus>(
@@ -535,76 +532,9 @@ export const SettingsApp: React.FC = () => {
     }
   };
 
-  const restorePathsToDesktop = async (paths: string[]) => {
-    for (const p of paths) {
-      try {
-        await invoke("restore_to_desktop", { path: p });
-      } catch {
-        // ignore non-vault paths
-      }
-    }
-  };
-
-  const handleDeleteFence = async (fenceId: string) => {
-    const target = config.fences.find((f) => f.id === fenceId);
-    if (target) {
-      const paths = target.tabs
-        .filter((t) => !t.mapped_path)
-        .flatMap((t) => t.item_paths);
-      await restorePathsToDesktop(paths);
-      const foldersToClean = new Set<string>();
-      for (const t of target.tabs) {
-        if (t.vault_folder) foldersToClean.add(t.vault_folder);
-      }
-      if (target.vault_folder) foldersToClean.add(target.vault_folder);
-      for (const folderName of foldersToClean) {
-        invoke("remove_empty_fence_vault_dir", { folderName }).catch(
-          console.error
-        );
-      }
-    }
-    persistConfig({
-      ...config,
-      fences: config.fences.filter((f) => f.id !== fenceId),
-    });
-  };
-
-  const handleDeleteTab = async (fenceId: string, tabId: string) => {
-    const targetFence = config.fences.find((f) => f.id === fenceId);
-    const targetTab = targetFence?.tabs.find((t) => t.id === tabId);
-    if (targetTab && !targetTab.mapped_path) {
-      await restorePathsToDesktop(targetTab.item_paths);
-    }
-    if (targetTab?.vault_folder) {
-      invoke("remove_empty_fence_vault_dir", {
-        folderName: targetTab.vault_folder,
-      }).catch(console.error);
-    }
-    if (
-      targetFence &&
-      targetFence.tabs.length <= 1 &&
-      targetFence.vault_folder &&
-      targetFence.vault_folder !== targetTab?.vault_folder
-    ) {
-      invoke("remove_empty_fence_vault_dir", {
-        folderName: targetFence.vault_folder,
-      }).catch(console.error);
-    }
-    const nextFences = config.fences
-      .map((f) => {
-        if (f.id !== fenceId) return f;
-        const remaining = f.tabs.filter((t) => t.id !== tabId);
-        if (remaining.length === 0) return null;
-        return {
-          ...f,
-          tabs: remaining,
-          active_tab_id:
-            f.active_tab_id === tabId ? remaining[0].id : f.active_tab_id,
-        };
-      })
-      .filter((f): f is Fence => f !== null);
-    persistConfig({ ...config, fences: nextFences });
-  };
+  const handleDeleteFence = (fenceId: string) => restoreGroup(saving, acceptConfig, fenceId);
+  const handleDeleteTab = (fenceId: string, tabId: string) =>
+    restoreGroup(saving, acceptConfig, fenceId, tabId);
 
   const handleToggleAutoStart = async (enabled: boolean) => {
     try {
@@ -650,8 +580,7 @@ export const SettingsApp: React.FC = () => {
         proxy_enabled: nextEnabled,
         proxy_url: nextUrl,
       };
-      await invoke("save_app_config", { config: nextCfg });
-      setConfig(nextCfg);
+      if (!(await persistConfig(nextCfg))) return;
       setProxyJustSaved(true);
       if (savedBtnTimerRef.current !== null) {
         window.clearTimeout(savedBtnTimerRef.current);
@@ -674,15 +603,7 @@ export const SettingsApp: React.FC = () => {
 
   const handleClearAllFences = async () => {
     setShowClearConfirm(false);
-    try {
-      await invoke("restore_all_vault_files");
-    } catch {
-      const allPaths = config.fences.flatMap((f) =>
-        f.tabs.filter((t) => !t.mapped_path).flatMap((t) => t.item_paths)
-      );
-      await restorePathsToDesktop(allPaths);
-    }
-    persistConfig({ ...config, fences: [], rules: [] });
+    await restoreGroup(saving, acceptConfig);
   };
 
   const allTabOptions = config.fences.flatMap((fence, fIdx) =>
@@ -862,7 +783,7 @@ export const SettingsApp: React.FC = () => {
           <img src={appIcon} alt="DeskBox" className="brand-icon" />
           <div>
             <div className="brand-title">DeskBox 桌盒</div>
-            <div className="brand-sub">控制中心 v1.9.0</div>
+            <div className="brand-sub">控制中心 v1.9.2</div>
           </div>
         </div>
 
@@ -2276,7 +2197,7 @@ export const SettingsApp: React.FC = () => {
                   </span>
                   <div className="setting-info">
                     <div className="setting-title">
-                      当前版本 v{updateInfo?.current_version ?? "1.9.0"}
+                      当前版本 v{updateInfo?.current_version ?? "1.9.2"}
                       {updateInfo?.has_update && (
                         <span className="update-new-badge">
                           新版本 v{updateInfo.latest_version}

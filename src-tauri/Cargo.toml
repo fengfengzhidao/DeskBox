@@ -1,6 +1,6 @@
 [package]
 name = "deskbox"
-version = "1.9.0"
+version = "1.9.2"
 description = "DeskBox - Lightweight Windows & macOS Desktop Fences & Organizer built with Rust + Tauri 2"
 authors = ["fengfengzhidao"]
 edition = "2021"
@@ -19,12 +19,17 @@ tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 notify = "6"
+ring = "0.17"
 base64 = "0.22"
 dirs = "5"
 png = "0.17"
 ureq = { version = "2", features = ["json", "socks-proxy"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+trash = "5"
+
 [target.'cfg(windows)'.dependencies]
+clipboard-win = "5"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",

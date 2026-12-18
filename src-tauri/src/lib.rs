@@ -17,41 +17,55 @@ use native_drag::NativeDragResult;
 use preview::FilePreviewData;
 use rules::AppConfig;
 use std::collections::HashSet;
-use updater::UpdateInfo;
 use std::path::PathBuf;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
+use updater::UpdateInfo;
 
 #[tauri::command]
-fn get_desktop_items(app: AppHandle) -> Vec<DesktopItem> {
-    let cfg = rules::load_config(&app);
-    fs_ops::list_desktop_items(cfg.show_shortcut_arrow, cfg.show_media_thumbnails)
+async fn get_desktop_items(app: AppHandle) -> Result<Vec<DesktopItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = rules::load_config(&app);
+        fs_ops::list_desktop_items(cfg.show_shortcut_arrow, cfg.show_media_thumbnails)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_items_by_paths(app: AppHandle, paths: Vec<String>) -> Vec<DesktopItem> {
-    let cfg = rules::load_config(&app);
-    fs_ops::list_items_by_paths(&paths, cfg.show_shortcut_arrow, cfg.show_media_thumbnails)
+async fn get_items_by_paths(
+    app: AppHandle,
+    paths: Vec<String>,
+) -> Result<Vec<DesktopItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = rules::load_config(&app);
+        fs_ops::list_items_by_paths(&paths, cfg.show_shortcut_arrow, cfg.show_media_thumbnails)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_mapped_folder_items(
+async fn get_mapped_folder_items(
     app: AppHandle,
     folder_path: String,
-    watcher_state: State<FsWatcherState>,
-) -> Vec<DesktopItem> {
-    let cfg = rules::load_config(&app);
-    let path = PathBuf::from(&folder_path);
-    fs_ops::watch_extra_dir(&watcher_state, &path);
-    fs_ops::list_directory_items(
-        &path,
-        "mapped",
-        cfg.show_shortcut_arrow,
-        cfg.show_media_thumbnails,
-    )
+) -> Result<Vec<DesktopItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = rules::load_config(&app);
+        let path = PathBuf::from(&folder_path);
+        fs_ops::watch_extra_dir(&app.state::<FsWatcherState>(), &path);
+        fs_ops::list_directory_items(
+            &path,
+            "mapped",
+            cfg.show_shortcut_arrow,
+            cfg.show_media_thumbnails,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -86,12 +100,16 @@ fn stash_desktop_file(
 }
 
 #[tauri::command]
-fn restore_to_desktop(
+async fn restore_to_desktop(
     app: AppHandle,
     path: String,
     at_cursor: Option<bool>,
 ) -> Result<String, String> {
-    fs_ops::restore_to_desktop(&app, &path, at_cursor.unwrap_or(false))
+    tauri::async_runtime::spawn_blocking(move || {
+        fs_ops::restore_to_desktop(&app, &path, at_cursor.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -112,11 +130,6 @@ async fn start_native_file_drag(
     tauri::async_runtime::spawn_blocking(move || native_drag::start_native_file_drag(&app, paths))
         .await
         .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn restore_all_vault_files(app: AppHandle) -> Result<usize, String> {
-    fs_ops::restore_all_vault_files(&app)
 }
 
 #[tauri::command]
@@ -187,7 +200,7 @@ async fn paste_files_from_clipboard(
     app: AppHandle,
     target_dir: Option<String>,
     fence_folder: Option<String>,
-) -> Result<(Vec<String>, bool, Vec<String>), String> {
+) -> Result<(Vec<String>, bool, Vec<String>, Vec<String>), String> {
     tauri::async_runtime::spawn_blocking(move || {
         fs_ops::paste_files_from_clipboard(&app, target_dir.as_deref(), fence_folder.as_deref())
     })
@@ -233,16 +246,6 @@ fn ensure_fence_vault_dir(
     existing_folder: Option<String>,
 ) -> Result<String, String> {
     fs_ops::ensure_fence_vault_dir(&app, &fence_id, &fence_title, existing_folder.as_deref())
-}
-
-#[tauri::command]
-fn open_fence_vault_dir(
-    app: AppHandle,
-    fence_id: String,
-    fence_title: String,
-    existing_folder: Option<String>,
-) -> Result<(String, String), String> {
-    fs_ops::open_fence_vault_dir(&app, &fence_id, &fence_title, existing_folder.as_deref())
 }
 
 #[tauri::command]
@@ -332,14 +335,29 @@ fn save_app_config(
     config: AppConfig,
     hit_state: State<HitTestState>,
     search_state: State<SearchEngineState>,
-) -> Result<(), String> {
-    rules::save_config(&app, &config)?;
-    desktop_layer::set_overlay_always_on_bottom(&app, &hit_state, config.always_on_bottom);
+) -> Result<AppConfig, String> {
+    let previous = rules::load_config(&app);
+    let config = rules::update_config(&app, |current| {
+        if config.revision != current.revision {
+            return Err("STALE_CONFIG".into());
+        }
+        if config.schema_version != 2 {
+            return Err("配置版本不兼容".into());
+        }
+        *current = config;
+        Ok(true)
+    })?;
+    if previous.always_on_bottom != config.always_on_bottom {
+        desktop_layer::set_overlay_always_on_bottom(&app, &hit_state, config.always_on_bottom);
+    }
     desktop_layer::set_double_click_hide_enabled(config.double_click_hide_desktop);
-    apply_settings_window_theme(&app, &config.theme_mode);
-    search_state.sync_roots_with_config(&app, &config.search_index_roots);
-    let _ = app.emit("config-updated", &config);
-    Ok(())
+    if previous.theme_mode != config.theme_mode {
+        apply_settings_window_theme(&app, &config.theme_mode);
+    }
+    if previous.search_index_roots != config.search_index_roots {
+        search_state.sync_roots_with_config(&app, &config.search_index_roots);
+    }
+    Ok(config)
 }
 
 #[tauri::command]
@@ -581,19 +599,18 @@ fn update_hit_rects(rects: Vec<HitRect>, state: State<HitTestState>) {
 }
 
 #[tauri::command]
-fn set_modal_open(
-    app: AppHandle,
-    open: bool,
-    elevate: Option<bool>,
-    state: State<HitTestState>,
-) {
+fn set_modal_open(app: AppHandle, open: bool, elevate: Option<bool>, state: State<HitTestState>) {
     if let Ok(mut guard) = state.modal_open.lock() {
         *guard = open;
     }
     if let Some(should_elevate) = elevate {
         desktop_layer::set_overlay_elevated(&app, &state, should_elevate);
     }
-    if open && !state.native_drag_active.load(std::sync::atomic::Ordering::Acquire) {
+    if open
+        && !state
+            .native_drag_active
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.set_ignore_cursor_events(false);
         }
@@ -637,10 +654,7 @@ async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
 }
 
 #[tauri::command]
-async fn test_network_proxy(
-    proxy_enabled: bool,
-    proxy_url: String,
-) -> Result<String, String> {
+async fn test_network_proxy(proxy_enabled: bool, proxy_url: String) -> Result<String, String> {
     let proxy = if proxy_enabled {
         let trimmed = proxy_url.trim().to_string();
         if trimmed.is_empty() {
@@ -650,11 +664,9 @@ async fn test_network_proxy(
     } else {
         None
     };
-    tauri::async_runtime::spawn_blocking(move || {
-        updater::test_github_connection(proxy.as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || updater::test_github_connection(proxy.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -682,6 +694,37 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        // WebViews may issue commands while Tauri is still creating other windows.
+        // Plugins are initialized before any configured window is constructed.
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("config-store")
+                .setup(|app, _| {
+                    use tauri_plugin_dialog::DialogExt;
+                    if fs_ops::isolated_dev()
+                        && app.config().identifier != "com.fengfengzhidao.deskbox.dev"
+                    {
+                        return Err("开发版必须使用隔离的应用标识".into());
+                    }
+                    match rules::initialize(app) {
+                        Ok(true) => {
+                            app.dialog()
+                                .message(
+                                    "配置损坏或丢失，已从备份恢复。损坏的原件保留在配置目录中。",
+                                )
+                                .show(|_| {});
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            app.dialog()
+                                .message(format!("无法打开配置，已停止启动。{}", error))
+                                .blocking_show();
+                            return Err(error.into());
+                        }
+                    }
+                    Ok(())
+                })
+                .build(),
+        )
         .manage(HitTestState::default())
         .manage(FsWatcherState::default())
         .manage(SearchEngineState::default())
@@ -689,6 +732,11 @@ pub fn run() {
         .manage(QuickLookState::default())
         .setup(|app| {
             let app_handle = app.handle().clone();
+            if fs_ops::isolated_dev() {
+                if let Some(win) = app.get_webview_window("settings") {
+                    let _ = win.set_title("DeskBox 开发版 · 模拟桌面");
+                }
+            }
             let config = rules::load_config(&app_handle);
             apply_settings_window_theme(&app_handle, &config.theme_mode);
 
@@ -839,7 +887,7 @@ pub fn run() {
             get_cursor_screen_pos,
             position_desktop_icons,
             start_native_file_drag,
-            restore_all_vault_files,
+            fs_ops::recovery::restore_group,
             delete_file_to_recycle_bin,
             move_item_to_folder,
             move_item_to_desktop,
@@ -851,7 +899,7 @@ pub fn run() {
             rename_item,
             open_vault_dir,
             ensure_fence_vault_dir,
-            open_fence_vault_dir,
+            fs_ops::directory::directory_action,
             rename_fence_vault_dir,
             remove_empty_fence_vault_dir,
             sync_fence_vault_dirs,
