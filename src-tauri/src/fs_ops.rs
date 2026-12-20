@@ -689,12 +689,34 @@ pub fn set_windows_auto_start(enabled: bool) -> Result<(), String> {
     }
 }
 
+const MAX_CHANGED_PATHS: usize = 128;
+
+// A missing or oversized change set falls back to the original full refresh.
+fn collect_changed_paths(paths: &mut Option<HashSet<PathBuf>>, event: notify::Event) {
+    let Some(changed) = paths else { return };
+    if event.need_rescan() || event.paths.is_empty() {
+        *paths = None;
+        return;
+    }
+    for path in event.paths {
+        if !path.is_absolute() || path.to_str().is_none() {
+            *paths = None;
+            return;
+        }
+        changed.insert(path);
+        if changed.len() > MAX_CHANGED_PATHS {
+            *paths = None;
+            return;
+        }
+    }
+}
+
 pub fn init_fs_watcher(app: AppHandle, state: &FsWatcherState, extra_dirs: Vec<PathBuf>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let Ok(mut watcher) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
             if !matches!(event.kind, notify::EventKind::Access(_)) {
-                let _ = tx.send(());
+                let _ = tx.send(event);
             }
         }
     }) else {
@@ -723,13 +745,18 @@ pub fn init_fs_watcher(app: AppHandle, state: &FsWatcherState, extra_dirs: Vec<P
     *state.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(watcher);
 
     std::thread::spawn(move || {
-        while rx.recv().is_ok() {
+        while let Ok(first) = rx.recv() {
             let started = Instant::now();
+            let mut paths = Some(HashSet::new());
+            collect_changed_paths(&mut paths, first);
             // Refresh after the last event, with a bound for continuous writes.
-            while started.elapsed() < Duration::from_millis(800)
-                && rx.recv_timeout(Duration::from_millis(180)).is_ok()
-            {}
-            let _ = app.emit("desktop-fs-changed", ());
+            while started.elapsed() < Duration::from_millis(800) {
+                let Ok(event) = rx.recv_timeout(Duration::from_millis(180)) else {
+                    break;
+                };
+                collect_changed_paths(&mut paths, event);
+            }
+            let _ = app.emit("desktop-fs-changed", paths);
         }
     });
 }
@@ -2567,6 +2594,44 @@ pub fn reveal_in_explorer(raw_path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_coalesces_writes_and_keeps_both_sides_of_a_rename() {
+        let recording = std::env::temp_dir().join("recording.mp4");
+        let renamed = std::env::temp_dir().join("finished.mp4");
+        let mut paths = Some(HashSet::new());
+        for _ in 0..200 {
+            let write = notify::Event::default().add_path(recording.clone());
+            collect_changed_paths(&mut paths, write);
+        }
+        let rename = notify::Event::default()
+            .add_path(recording.clone())
+            .add_path(renamed.clone());
+        collect_changed_paths(&mut paths, rename);
+        assert_eq!(paths, Some(HashSet::from([recording, renamed])));
+    }
+
+    #[test]
+    fn watcher_uses_full_refresh_for_incomplete_or_large_batches() {
+        let file = |i: usize| {
+            notify::Event::default().add_path(std::env::temp_dir().join(i.to_string()))
+        };
+        for event in [
+            notify::Event::default(),
+            file(0).set_flag(notify::event::Flag::Rescan),
+            notify::Event::default().add_path("relative".into()),
+        ] {
+            let mut paths = Some(HashSet::new());
+            collect_changed_paths(&mut paths, event);
+            collect_changed_paths(&mut paths, file(1));
+            assert_eq!(paths, None);
+        }
+        let mut paths = Some(HashSet::new());
+        for i in 0..=MAX_CHANGED_PATHS {
+            collect_changed_paths(&mut paths, file(i));
+        }
+        assert_eq!(paths, None);
+    }
 
     #[test]
     fn test_stash_and_restore_no_ghost_duplicates() {

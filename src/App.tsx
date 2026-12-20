@@ -1264,6 +1264,7 @@ export const App: React.FC = () => {
 
         if (isSubfolder) {
           setSelection({ fenceId, paths: [newPath], anchorPath: newPath });
+          window.dispatchEvent(new Event("deskbox-refresh-browse"));
           return newPath;
         }
 

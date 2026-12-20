@@ -5,8 +5,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { useBrowseFolder } from "../utils/useBrowseFolder";
 import {
   ArrowDown,
   ArrowLeft,
@@ -158,8 +157,6 @@ export const FenceModal: React.FC<FenceModalProps> = ({
   const [browseStacks, setBrowseStacks] = useState<Record<string, BrowseCrumb[]>>(
     {}
   );
-  const [browseItems, setBrowseItems] = useState<DesktopItem[]>([]);
-  const [browseLoading, setBrowseLoading] = useState(false);
 
   // Pointer-based drag-to-reorder state (WebView2 intercepts HTML5 draggable)
   const [dragState, setDragState] = useState<{
@@ -197,40 +194,7 @@ export const FenceModal: React.FC<FenceModalProps> = ({
   const isBrowsingSubfolder = currentBrowseFolder !== null;
   const isMappedOrSubfolder = Boolean(activeTab?.mapped_path) || isBrowsingSubfolder;
 
-  const loadBrowseFolder = useCallback(async (folderPath: string) => {
-    setBrowseLoading(true);
-    try {
-      const items = await invoke<DesktopItem[]>("get_mapped_folder_items", {
-        folderPath,
-      });
-      setBrowseItems(items);
-    } catch (err) {
-      console.error("Failed to list folder in modal:", err);
-      setBrowseItems([]);
-    } finally {
-      setBrowseLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!currentBrowseFolder) {
-      setBrowseItems([]);
-      return;
-    }
-    loadBrowseFolder(currentBrowseFolder.path);
-  }, [currentBrowseFolder, loadBrowseFolder]);
-
-  useEffect(() => {
-    if (!currentBrowseFolder) return;
-    const folderPath = currentBrowseFolder.path;
-    const onRefresh = () => loadBrowseFolder(folderPath);
-    const unlistenPromise = listen("desktop-fs-changed", onRefresh);
-    window.addEventListener("deskbox-refresh-browse", onRefresh);
-    return () => {
-      unlistenPromise.then((u) => u());
-      window.removeEventListener("deskbox-refresh-browse", onRefresh);
-    };
-  }, [currentBrowseFolder, loadBrowseFolder]);
+  const { browseItems, browseLoading } = useBrowseFolder(currentBrowseFolder?.path);
 
   // Clear selection when switching tab
   useEffect(() => {
@@ -369,25 +333,22 @@ export const FenceModal: React.FC<FenceModalProps> = ({
     onClose,
   ]);
 
-  // Auto-focus rename input
+  // A background listing refresh must not reset the caret while typing.
+  const renameItem = renamingPath ? rawItems.find(i => i.path === renamingPath) : null;
+  const extensionIndex = renameItem && !renameItem.is_dir && !renameItem.is_shortcut
+    ? renameItem.name.lastIndexOf(".")
+    : -1;
   useEffect(() => {
     if (!renamingPath) return;
-    const item = rawItems.find((i) => i.path === renamingPath);
     const frame = window.requestAnimationFrame(() => {
       const input = renameInputRef.current;
       if (!input) return;
       input.focus();
-      if (item && !item.is_dir && !item.is_shortcut) {
-        const dotIdx = item.name.lastIndexOf(".");
-        if (dotIdx > 0) {
-          input.setSelectionRange(0, dotIdx);
-          return;
-        }
-      }
-      input.select();
+      if (extensionIndex > 0) input.setSelectionRange(0, extensionIndex);
+      else input.select();
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [renamingPath, rawItems]);
+  }, [renamingPath, extensionIndex]);
 
   // Tab operations
   const handleAddTab = () => {
@@ -638,16 +599,13 @@ export const FenceModal: React.FC<FenceModalProps> = ({
       return;
     }
     try {
-      const newPath = await onRenameItem(
+      await onRenameItem(
         item,
         trimmed,
         fence.id,
         activeTab,
         isBrowsingSubfolder
       );
-      if (newPath && isBrowsingSubfolder && currentBrowseFolder) {
-        await loadBrowseFolder(currentBrowseFolder.path);
-      }
       showToast("已重命名");
     } catch (err) {
       showToast(String(err), 2400);
@@ -672,9 +630,6 @@ export const FenceModal: React.FC<FenceModalProps> = ({
       isBrowsingSubfolder
     );
     setSelectedPaths([]);
-    if (isBrowsingSubfolder && currentBrowseFolder) {
-      await loadBrowseFolder(currentBrowseFolder.path);
-    }
     if (succeeded !== items.length) return showToast("移动成功 " + succeeded + " 项，失败 " + (items.length - succeeded) + " 项");
     showToast(`已移动 ${items.length} 项到「${target.tabTitle}」`);
   };
@@ -691,9 +646,6 @@ export const FenceModal: React.FC<FenceModalProps> = ({
     if (!activeTab || items.length === 0) return;
     const succeeded = await onDeleteItems(items, fence.id, activeTab, isBrowsingSubfolder);
     setSelectedPaths([]);
-    if (isBrowsingSubfolder && currentBrowseFolder) {
-      await loadBrowseFolder(currentBrowseFolder.path);
-    }
     if (succeeded !== items.length) return showToast("成功 " + succeeded + " 项，失败 " + (items.length - succeeded) + " 项");
     showToast(`已将 ${items.length} 项移入回收站`);
   };

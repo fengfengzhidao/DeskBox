@@ -7,8 +7,7 @@ import React, {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { useBrowseFolder } from "../utils/useBrowseFolder";
 import {
   ArrowLeft,
   ArrowUpDown,
@@ -226,8 +225,6 @@ export const FenceCard: React.FC<FenceCardProps> = ({
   const [browseStacks, setBrowseStacks] = useState<Record<string, BrowseCrumb[]>>(
     {}
   );
-  const [browseItems, setBrowseItems] = useState<DesktopItem[]>([]);
-  const [browseLoading, setBrowseLoading] = useState(false);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const iconSizeRef = useRef(iconSize);
@@ -255,42 +252,7 @@ export const FenceCard: React.FC<FenceCardProps> = ({
     currentStack.length > 0 ? currentStack[currentStack.length - 1] : null;
   const isBrowsingSubfolder = currentBrowseFolder !== null;
 
-  const loadBrowseFolder = useCallback(async (folderPath: string) => {
-    setBrowseLoading(true);
-    try {
-      const items = await invoke<DesktopItem[]>("get_mapped_folder_items", {
-        folderPath,
-      });
-      setBrowseItems(items);
-    } catch (err) {
-      console.error("Failed to list folder:", err);
-      setBrowseItems([]);
-    } finally {
-      setBrowseLoading(false);
-    }
-  }, []);
-
-  // Load items whenever currentBrowseFolder changes
-  useEffect(() => {
-    if (!currentBrowseFolder) {
-      setBrowseItems([]);
-      return;
-    }
-    loadBrowseFolder(currentBrowseFolder.path);
-  }, [currentBrowseFolder, loadBrowseFolder]);
-
-  // Auto-refresh active subfolder on FS changes or explicit drop refresh
-  useEffect(() => {
-    if (!currentBrowseFolder) return;
-    const folderPath = currentBrowseFolder.path;
-    const onRefresh = () => loadBrowseFolder(folderPath);
-    const unlistenPromise = listen("desktop-fs-changed", onRefresh);
-    window.addEventListener("deskbox-refresh-browse", onRefresh);
-    return () => {
-      unlistenPromise.then((u) => u());
-      window.removeEventListener("deskbox-refresh-browse", onRefresh);
-    };
-  }, [currentBrowseFolder, loadBrowseFolder]);
+  const { browseItems, browseLoading } = useBrowseFolder(currentBrowseFolder?.path);
 
   // Per-fence Ctrl + Wheel icon zoom
   useEffect(() => {
@@ -567,16 +529,13 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       }
 
       try {
-        const newPath = await onRenameItem(
+        await onRenameItem(
           item,
           trimmed,
           fence.id,
           activeTab,
           isBrowsingSubfolder
         );
-        if (newPath && isBrowsingSubfolder && currentBrowseFolder) {
-          await loadBrowseFolder(currentBrowseFolder.path);
-        }
       } catch (err) {
         showToast(String(err), 2400);
       } finally {
@@ -589,8 +548,6 @@ export const FenceCard: React.FC<FenceCardProps> = ({
       onRenameItem,
       fence.id,
       isBrowsingSubfolder,
-      currentBrowseFolder,
-      loadBrowseFolder,
       showToast,
     ]
   );
