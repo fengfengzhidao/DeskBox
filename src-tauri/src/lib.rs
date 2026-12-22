@@ -264,8 +264,10 @@ fn remove_empty_fence_vault_dir(app: AppHandle, folder_name: String) {
 }
 
 #[tauri::command]
-fn sync_fence_vault_dirs(app: AppHandle) -> Result<rules::AppConfig, String> {
-    fs_ops::sync_fence_vault_dirs(&app)
+async fn sync_fence_vault_dirs(app: AppHandle, startup: bool) -> Result<rules::AppConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::sync_fence_vault_dirs(&app, startup))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]

@@ -26,6 +26,74 @@ fn children(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .map_err(|e| format!("无法枚举 {}，{}", dir.display(), e))
 }
 
+// Only enumerate the tab root and internal slots. An incomplete listing must
+// never be interpreted as a deletion.
+fn reconcile_tab(tab: &mut rules::FenceTab, vault: &Path) -> Result<bool, String> {
+    let Some(folder) = tab
+        .vault_folder
+        .as_deref()
+        .filter(|s| is_valid_single_folder_name(s))
+    else {
+        return Ok(false);
+    };
+    if tab.mapped_path.is_some() {
+        return Ok(false);
+    }
+    let dir = vault.join(folder.trim());
+    transfer::checked_metadata(&dir)?;
+    let tracked: HashSet<_> = tab.item_paths.iter().map(PathBuf::from).collect();
+    let parents: HashSet<_> = tracked.iter().filter_map(|p| p.parent()).collect();
+    let mut found = Vec::new();
+    for path in children(&dir)? {
+        if !tracked.contains(&path)
+            && (timestamp_slot(&path)
+                || (is_internal_slot(&path) && parents.contains(path.as_path())))
+            && transfer::checked_metadata(&path)?.is_dir()
+        {
+            found.extend(children(&path)?);
+        } else {
+            found.push(path);
+        }
+    }
+    found.retain(|p| {
+        !p.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("desktop.ini"))
+    });
+    found.sort();
+    let mut remaining: HashSet<_> = found.iter().map(PathBuf::as_path).collect();
+    let mut next = Vec::new();
+    for raw in &tab.item_paths {
+        let path = Path::new(raw);
+        let local = path.parent().is_some_and(|parent| {
+            parent == dir || (is_internal_slot(parent) && parent.parent() == Some(&dir))
+        });
+        if !local || remaining.remove(path) {
+            next.push(raw.clone());
+        }
+    }
+    for path in &found {
+        if remaining.contains(path.as_path()) {
+            next.push(path.to_str().ok_or("无法读取文件名")?.to_owned());
+        }
+    }
+    if tab.item_paths == next {
+        return Ok(false);
+    }
+    tab.item_paths = next;
+    Ok(true)
+}
+
+pub(super) fn reconcile_tabs(cfg: &mut AppConfig, vault: &Path) -> bool {
+    let mut changed = false;
+    for tab in cfg.fences.iter_mut().flat_map(|f| &mut f.tabs) {
+        match reconcile_tab(tab, vault) {
+            Ok(updated) => changed |= updated,
+            Err(err) => eprintln!("跳过收纳目录同步 {}，{}", tab.title, err),
+        }
+    }
+    changed
+}
+
 // Include untracked legacy files on reset. A tracked folder is always a single
 // user item, even when its name looks like an internal slot.
 fn inventory(
@@ -230,6 +298,47 @@ mod tests {
         );
         (base, desktop, vault, cfg)
     }
+    #[test]
+    fn sync_external_changes_preserves_order_and_flattens_only_slots() {
+        let (base, desktop, vault, mut cfg) = setup();
+        let dir = vault.join("A");
+        let folder = dir.join("chatgpt离线包");
+        let zip = dir.join("chatgpt离线包.zip");
+        let slot = reserve_slot(&dir).unwrap();
+        let doc = slot.join("doc.txt");
+        let external = desktop.join("external");
+        fs::create_dir(&folder).unwrap();
+        for path in [&doc, &zip, &folder.join("nested"), &dir.join("Desktop.ini")] {
+            fs::write(path, b"test").unwrap();
+        }
+        let paths = |items: &[&Path]| {
+            items
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        cfg.fences[0].tabs[0].item_paths = paths(&[&doc, &external, &folder]);
+        assert!(reconcile_tabs(&mut cfg, &vault));
+        assert_eq!(
+            cfg.fences[0].tabs[0].item_paths,
+            paths(&[&doc, &external, &folder, &zip])
+        );
+        assert!(!reconcile_tabs(&mut cfg, &vault));
+        let renamed = slot.join("renamed.txt");
+        fs::rename(&doc, &renamed).unwrap();
+        fs::remove_file(&zip).unwrap();
+        assert!(reconcile_tabs(&mut cfg, &vault));
+        assert_eq!(
+            cfg.fences[0].tabs[0].item_paths,
+            paths(&[&external, &folder, &renamed])
+        );
+        assert!(cfg.fences[0].tabs[1].item_paths.is_empty());
+        fs::rename(&dir, vault.join("offline")).unwrap();
+        assert!(!reconcile_tabs(&mut cfg, &vault));
+        assert_eq!(cfg.fences[0].tabs[0].item_paths.len(), 3);
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn close_last_regular_tab_preserves_mapped_tab_and_files() {
         let (base, desktop, vault, mut cfg) = setup();

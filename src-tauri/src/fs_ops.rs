@@ -1143,9 +1143,13 @@ fn sync_fences_vault_dirs_with_root(
     changed
 }
 
-pub fn sync_fence_vault_dirs(app: &AppHandle) -> Result<crate::rules::AppConfig, String> {
+pub fn sync_fence_vault_dirs(app: &AppHandle, startup: bool) -> Result<crate::rules::AppConfig, String> {
     let vault = vault_root(app);
-    crate::rules::update_config(app, |cfg| Ok(sync_fences_vault_dirs_with_root(cfg, &vault)))
+    crate::rules::update_config(app, |cfg| {
+        let migrated = startup && sync_fences_vault_dirs_with_root(cfg, &vault);
+        let updated = recovery::reconcile_tabs(cfg, &vault);
+        Ok(migrated || updated)
+    })
 }
 
 #[cfg(windows)]

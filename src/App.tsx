@@ -645,13 +645,21 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selection, activeFenceId, persistConfig, refreshAllFiles, quickLook, modalFenceId, desktopItems, extraItems, mappedItems, resolvedTheme, beginOperation]);
 
-  // Initial load: ensure each fence has its dedicated vault folder and migrate legacy flat items
+  const syncVault = useCallback(async (startup: boolean) => {
+    const finish = await beginOperation();
+    try {
+      await saving.current;
+      acceptConfig(await invoke<AppConfig>("sync_fence_vault_dirs", { startup }));
+    } finally {
+      await finish();
+    }
+  }, [acceptConfig, beginOperation, saving]);
+
   useEffect(() => {
-    invoke<AppConfig>("sync_fence_vault_dirs")
-      .catch(() => invoke<AppConfig>("load_app_config"))
-      .then(acceptConfig)
+    syncVault(true)
+      .catch(() => invoke<AppConfig>("load_app_config").then(acceptConfig))
       .catch(err => void message("加载配置失败，" + String(err)));
-  }, [acceptConfig]);
+  }, [acceptConfig, syncVault]);
 
   const handlePopoverOpenChange = useCallback(
     (fenceId: string, open: boolean) => {
@@ -942,8 +950,9 @@ export const App: React.FC = () => {
       acceptConfig(event.payload);
     });
 
-    const onFsChanged = () => {
+    const onFsChanged = async () => {
       if (isDroppingRef.current) { deferredRefresh.current = true; return; }
+      await syncVault(false).catch(err => console.error("收纳目录同步失败", err));
       const latest = configRef.current;
       if (latest && !isDroppingRef.current) {
         refreshAllFiles(latest);
@@ -1078,7 +1087,7 @@ export const App: React.FC = () => {
         window.clearTimeout(layoutToastTimerRef.current);
       }
     };
-  }, [persistConfig, refreshAllFiles, runAutoOrganize]);
+  }, [persistConfig, refreshAllFiles, runAutoOrganize, syncVault]);
 
   // Track overlay viewport & multi-monitor layout changes (e.g. DPI, resolution, monitor plug/unplug)
   useEffect(() => {
