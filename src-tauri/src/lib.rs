@@ -1,4 +1,5 @@
 mod desktop_layer;
+mod diagnostics;
 mod file_search;
 mod fs_ops;
 mod global_hotkey;
@@ -734,6 +735,7 @@ pub fn run() {
         .manage(QuickLookState::default())
         .setup(|app| {
             let app_handle = app.handle().clone();
+            diagnostics::init(&app_handle);
             if fs_ops::isolated_dev() {
                 if let Some(win) = app.get_webview_window("settings") {
                     let _ = win.set_title("DeskBox 开发版 · 模拟桌面");
@@ -786,6 +788,8 @@ pub fn run() {
                 MenuItem::with_id(app, "open_settings", "打开控制中心", true, None::<&str>)?;
             let show_overlay_item =
                 MenuItem::with_id(app, "show_overlay", "刷新桌面分区", true, None::<&str>)?;
+            let rebuild_overlay_item =
+                MenuItem::with_id(app, "rebuild_overlay", "重建桌面覆盖层", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
@@ -794,6 +798,7 @@ pub fn run() {
                     &open_scenes_item,
                     &open_main_item,
                     &show_overlay_item,
+                    &rebuild_overlay_item,
                     &quit_item,
                 ],
             )?;
@@ -844,6 +849,13 @@ pub fn run() {
                             .unwrap_or(true);
                         desktop_layer::restore_overlay(app, bottom);
                     }
+                    "rebuild_overlay" => {
+                        desktop_layer::rebuild_overlay_window(
+                            app.clone(),
+                            "manual tray rebuild".to_string(),
+                            true,
+                        );
+                    }
                     "quit" => {
                         let _ = desktop_layer::set_native_icons_visible(true);
                         app.exit(0);
@@ -872,7 +884,10 @@ pub fn run() {
             }
             WindowEvent::Destroyed => {
                 if window.label() == "main" {
-                    let _ = desktop_layer::set_native_icons_visible(true);
+                    let hit_state = window.app_handle().state::<HitTestState>();
+                    if !desktop_layer::is_rebuilding_overlay(&hit_state) {
+                        let _ = desktop_layer::set_native_icons_visible(true);
+                    }
                 }
             }
             _ => {}
